@@ -4,6 +4,17 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.13] — 2026-06-15
+
+### Changed
+- **Clearer message when the LLM provider rejects your API key.** A 401/403 from the provider used
+  to surface as a raw `provider API 401: {…}` blob in the dictation overlay — easy to misread as a
+  generic glitch. It now shows a plain, actionable message ("API key rejected by {provider} ({status})
+  — check it in Settings → LLM provider") for both dictation polish/translate and meeting notes; the
+  raw provider response is still written to the log for diagnosis.
+- **Settings → LLM provider now shows the last 4 characters of the saved API key** (`✓ Saved · …1234`),
+  so it's always clear which key is actually active even though the field is masked.
+
 ## [0.2.12] — 2026-06-15
 
 ### Fixed (privacy)

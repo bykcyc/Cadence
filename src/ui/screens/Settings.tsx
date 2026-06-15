@@ -617,11 +617,17 @@ export function SettingsScreen(): ReactNode {
                   })
                 }
               />
-              {settings.notesApiKeys?.[settings.notesProvider]?.trim() && (
-                <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  ✓ {t('field.keySaved')}
-                </span>
-              )}
+              {(() => {
+                // Show the last 4 chars of the *saved* key so it's always clear which key is
+                // actually active (the field itself is masked). Mirrors how providers show "…1234".
+                const k = settings.notesApiKeys?.[settings.notesProvider]?.trim()
+                if (!k) return null
+                return (
+                  <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                    ✓ {t('field.keySaved')} · …{k.slice(-4)}
+                  </span>
+                )
+              })()}
             </div>
           </Row>
         </Section>
