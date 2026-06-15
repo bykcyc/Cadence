@@ -9,6 +9,7 @@ import { formatDateTime } from '@shared/datetime'
 import { currentApiKey, currentModel } from '@shared/notes'
 import { broadcast } from '../broadcast'
 import { mt } from '../i18n'
+import { log } from '../logger'
 
 const PROVIDER_ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
@@ -89,7 +90,12 @@ export async function runNotes(meetingId: string): Promise<void> {
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
-      throw new Error(`${settings.notesProvider} API ${res.status}: ${detail.slice(0, 300)}`)
+      // Raw provider response → log; user sees a clean message. 401/403 = key rejected.
+      log('warn', `${settings.notesProvider} API ${res.status}: ${detail.slice(0, 500)}`)
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(mt('llm.errAuth', { provider: settings.notesProvider, status: res.status }))
+      }
+      throw new Error(`${settings.notesProvider} API ${res.status}: ${detail.slice(0, 200)}`)
     }
     if (!res.body) throw new Error(mt('llm.errEmpty'))
 

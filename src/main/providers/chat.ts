@@ -2,6 +2,7 @@ import { getSettings } from '../settings'
 import type { NotesProvider } from '@shared/types'
 import { currentApiKey, currentModel } from '@shared/notes'
 import { mt } from '../i18n'
+import { log } from '../logger'
 
 const ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
@@ -44,7 +45,14 @@ export async function chatComplete(
   })
   if (!res.ok) {
     const detail = await res.text().catch(() => '')
-    throw new Error(`${s.notesProvider} API ${res.status}: ${detail.slice(0, 300)}`)
+    // Keep the raw provider response in the log (it names the rejected key / exact reason), but
+    // show the user a clean, actionable message — a bare "deepseek API 401: {json}" in the overlay
+    // just reads as "something's broken". 401/403 = the provider rejected the key itself.
+    log('warn', `${s.notesProvider} API ${res.status}: ${detail.slice(0, 500)}`)
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(mt('llm.errAuth', { provider: s.notesProvider, status: res.status }))
+    }
+    throw new Error(`${s.notesProvider} API ${res.status}: ${detail.slice(0, 200)}`)
   }
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
   const content = data.choices?.[0]?.message?.content?.trim()
