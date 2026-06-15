@@ -3,7 +3,7 @@ import { writeFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { initMain as initLoopback } from 'electron-audio-loopback'
-import { initSettings, getSettings } from './settings'
+import { initSettings, getSettings, onSettingsReloaded } from './settings'
 import { ensureRecordsDir } from './meetings'
 import { createMainWindow, showMainWindow, setQuitting, getMainWindow, applyThemeToWindow } from './windows'
 import { createTray } from './tray'
@@ -19,7 +19,7 @@ import { stopWorker } from './ml-manager'
 import { startWatcher, stopWatcher } from './watcher'
 import { startLocalApi, stopLocalApi } from './local-api'
 import { initHistory } from './dictation-history'
-import { registerDictation, stopDictation } from './dictation'
+import { registerDictation, stopDictation, applyDictationBindings } from './dictation'
 import { registerTts } from './tts'
 import { ensureTtsPython } from './ml-manager'
 import { destroyOverlay } from './overlay'
@@ -132,6 +132,10 @@ if (!gotLock) {
       startLocalApi()
       registerTts() // TTS playback-ended IPC; hotkey bindings applied via dictation manager
       registerDictation() // starts the global key hook; bindings active only if enabled
+      // If settings.json is changed by another process (e.g. a freshly-installed instance, or one
+      // that lingered after an update), reload it and re-apply hotkey bindings so this instance can
+      // never keep serving a stale API key / hotkey set. The key itself is read fresh per request.
+      onSettingsReloaded(() => applyDictationBindings())
       // Pre-warm the lightweight read-aloud engine in the background so the first use is fast.
       if (getSettings().ttsEnabled) void ensureTtsPython().catch(() => {})
     }

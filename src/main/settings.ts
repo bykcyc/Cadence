@@ -1,10 +1,12 @@
 import Store from 'electron-store'
 import { app } from 'electron'
-import { join } from 'node:path'
+import { join, dirname, basename } from 'node:path'
+import { watch, readFileSync, type FSWatcher } from 'node:fs'
 import type { AppSettings } from '@shared/types'
 import { DEFAULT_NOTES_PROMPT } from '@shared/notes'
 import { DEFAULT_POLISH_PROMPT } from '@shared/dictation'
 import { UiohookKey } from 'uiohook-napi'
+import { log } from './logger'
 
 function defaultRecordsDir(): string {
   // Clean per-user default for fresh installs: C:\Users\<user>\Documents\Cadence\Records.
@@ -13,9 +15,18 @@ function defaultRecordsDir(): string {
 }
 
 let store: Store<AppSettings>
+let reloadCb: (() => void) | null = null
+// Exact bytes of settings.json as WE last knew them. Used to tell our own writes (which we should
+// ignore) from a write by another process (which we must reload). See watchSettings().
+let lastSeenRaw: string | null = null
+let watcher: FSWatcher | null = null
+let reloadTimer: ReturnType<typeof setTimeout> | null = null
 
-export function initSettings(): void {
-  store = new Store<AppSettings>({
+// The Store is reconstructed (not just re-read) on an external change, so keep the defaults in one
+// place. Building it in a function (rather than a module const) keeps app.getPath() lazy and the
+// object literal in `new Store<AppSettings>({...})` position, so literal types narrow correctly.
+function makeStore(): Store<AppSettings> {
+  return new Store<AppSettings>({
     name: 'settings',
     defaults: {
       recordsDir: defaultRecordsDir(),
@@ -79,6 +90,56 @@ export function initSettings(): void {
       onboardingDone: false
     }
   })
+}
+
+/** Register a callback fired when the store is reloaded because ANOTHER process changed
+ *  settings.json on disk (see watchSettings). Lets live state — e.g. dictation hotkey bindings —
+ *  re-sync. The API key/model are always read fresh via getSettings(), so those self-heal too. */
+export function onSettingsReloaded(cb: () => void): void {
+  reloadCb = cb
+}
+
+function readRaw(): string | null {
+  try {
+    return readFileSync(store.path, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+// Watch settings.json for changes made by a DIFFERENT process and reload the in-memory store, so a
+// lingering/old instance can never keep serving stale settings (e.g. an out-of-date API key) after
+// the user changes them elsewhere. We watch the parent directory, not the file: electron-store
+// writes atomically via temp-file + rename, which breaks an fs.watch bound to the original inode.
+function watchSettings(): void {
+  try {
+    const file = basename(store.path)
+    watcher?.close()
+    watcher = watch(dirname(store.path), (_event, filename) => {
+      if (filename && filename !== file) return
+      if (reloadTimer) clearTimeout(reloadTimer)
+      reloadTimer = setTimeout(reloadIfChanged, 150) // coalesce the burst of events one write emits
+    })
+  } catch (e) {
+    log('warn', 'settings: file watch unavailable:', e instanceof Error ? e.message : String(e))
+  }
+}
+
+function reloadIfChanged(): void {
+  const raw = readRaw()
+  if (raw === null || raw === lastSeenRaw) return // our own write, or no real change → ignore
+  store = makeStore() // reconstruct so the in-memory cache is read fresh from disk (like at startup)
+  lastSeenRaw = readRaw()
+  log('info', 'settings: reloaded — settings.json was changed by another process')
+  try {
+    reloadCb?.()
+  } catch (e) {
+    log('warn', 'settings: reload handler failed:', e instanceof Error ? e.message : String(e))
+  }
+}
+
+export function initSettings(): void {
+  store = makeStore()
   // Migrate the legacy single API key into the per-provider map, then clear it so this runs
   // only ONCE. Otherwise, after the user deletes their last per-provider key (which empties the
   // map back to {}), the next launch would re-migrate and resurrect the deleted key.
@@ -111,6 +172,9 @@ export function initSettings(): void {
     }
     legacyStore.delete('notesModel')
   }
+
+  lastSeenRaw = readRaw()
+  watchSettings()
 }
 
 export function getSettings(): AppSettings {
@@ -123,6 +187,8 @@ export function getSetting<K extends keyof AppSettings>(key: K): AppSettings[K] 
 
 export function setSettings(patch: Partial<AppSettings>): AppSettings {
   store.set(patch)
+  // Remember the exact bytes we just wrote so our OWN watch event is recognised and ignored.
+  lastSeenRaw = readRaw()
   return store.store
 }
 

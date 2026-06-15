@@ -4,6 +4,17 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.14] — 2026-06-15
+
+### Fixed
+- **A lingering old instance could keep using a stale API key (or hotkeys).** If an out-of-date app
+  instance survived an update (e.g. it wasn't fully closed), it kept the previous settings — including
+  an old API key — in memory and could still handle the global dictation hotkeys. So dictation + AI
+  would send the *old* key and fail with a 401 even though Settings (and disk) already showed the new
+  one — which looked like "the app reverted my key after a build." Cadence now watches `settings.json`
+  and reloads live whenever another process changes it, so the active API key and hotkey bindings
+  always match what's saved. (The key is also read fresh from settings on every request.)
+
 ## [0.2.13] — 2026-06-15
 
 ### Changed
