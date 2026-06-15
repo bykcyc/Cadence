@@ -4,6 +4,19 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.12] — 2026-06-15
+
+### Fixed (privacy)
+- **Dictation could leave the microphone recording in the background.** A race between the
+  asynchronous mic-capture *start* and an immediate *stop* (e.g. a quick start→stop double-press,
+  common when "warming up" the model) could orphan the capture: it kept recording — even through a
+  later meeting — and then dumped everything to the LLM on the next hotkey press. Fixed three ways:
+  a stop during an in-flight start now aborts the capture (no orphan); a new dictation always starts
+  a fresh capture instead of reusing a stale one; and the recorder enforces a hard duration cap so
+  the mic can **never** keep recording in the background. Audio that arrives without an active
+  dictation session is discarded. (Dictation only ever captures between your start and stop — it
+  does not listen continuously.)
+
 ## [0.2.11] — 2026-06-10
 
 ### Added

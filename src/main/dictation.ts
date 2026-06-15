@@ -67,6 +67,10 @@ function stopSession(): void {
 function endSession(): void {
   if (session) clearTimeout(session.maxTimer)
   session = null
+  // Belt-and-suspenders: whenever a session ends, make sure the renderer mic capture is stopped
+  // too, so a capture can never outlive its session. (Audio that arrives with no active session is
+  // dropped in handleAudio.)
+  recorderWebContents()?.send(IPC.dictationCaptureStop)
   setState({ phase: 'idle', kind: null, message: '' })
   hideOverlay()
 }
