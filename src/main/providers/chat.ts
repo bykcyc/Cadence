@@ -21,6 +21,8 @@ export async function chatComplete(
   const apiKey = currentApiKey(s)
   if (!apiKey) throw new Error(mt('llm.errNoApiKey'))
   if (!currentModel(s).trim()) throw new Error(mt('llm.errNoModel'))
+  // Diagnostic: exactly which key tail / model this request uses (last-4 only; same as providers log).
+  log('info', `chat: provider=${s.notesProvider} model=${currentModel(s)} keyTail=…${apiKey.slice(-4)} keyLen=${apiKey.length}`)
   const messages = opts.system
     ? [
         { role: 'system', content: opts.system },

@@ -140,6 +140,10 @@ function reloadIfChanged(): void {
 
 export function initSettings(): void {
   store = makeStore()
+  // Diagnostic: the exact userData + settings file this process uses, and the loaded deepseek key
+  // tail — to catch a data-dir mismatch (e.g. sandbox redirect) where the app reads a different file.
+  const dk = store.store.notesApiKeys?.deepseek
+  log('info', `settings: userData=${app.getPath('userData')} file=${store.path} deepseekTail=${dk ? '…' + dk.slice(-4) : 'none'}`)
   // Migrate the legacy single API key into the per-provider map, then clear it so this runs
   // only ONCE. Otherwise, after the user deletes their last per-provider key (which empties the
   // map back to {}), the next launch would re-migrate and resurrect the deleted key.

@@ -4,6 +4,15 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.15] — 2026-06-16
+
+### Added
+- **Diagnostic logging for "wrong API key" reports.** The log now records, at startup, the exact
+  settings file + data directory the app is using (and the loaded API-key tail), and on every LLM
+  request the provider, model, and key tail (last 4) actually sent. This pinpoints cases where a
+  stale instance or a mismatched data dir caused an old key to be used — turning a confusing "!" into
+  a one-line answer in the log.
+
 ## [0.2.14] — 2026-06-15
 
 ### Fixed
