@@ -325,6 +325,7 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
           className="hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-500/10"
           onClick={(e) => {
             e.stopPropagation()
+            releaseAudioHandles() // free mic.flac/etc. so the OS allows the folder to be removed
             void window.api.meetings.delete(meeting.id).then((ok) => {
               if (ok) void refreshMeetings()
             })
@@ -337,6 +338,22 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
   )
 }
 
+/** Release any <audio> element's file handle before deleting a recording. Chromium keeps the media
+ *  file (mic.flac etc.) open while an <audio> has a src — even paused or scrolled off-screen — which
+ *  on Windows blocked the app's own delete (and manual deletion) with "file in use". Clearing src +
+ *  load() aborts the source so the OS frees the file. */
+function releaseAudioHandles(): void {
+  document.querySelectorAll('audio').forEach((a) => {
+    try {
+      a.pause()
+      a.removeAttribute('src')
+      a.load()
+    } catch {
+      /* ignore */
+    }
+  })
+}
+
 function AudioPlayer({ meeting }: { meeting: Meeting }): ReactNode {
   const { t } = useApp()
   const tracks = [
@@ -346,6 +363,9 @@ function AudioPlayer({ meeting }: { meeting: Meeting }): ReactNode {
   ].filter(Boolean) as { key: string; label: string; file: string }[]
   const [active, setActive] = useState(0)
   useEffect(() => setActive(0), [meeting.id])
+  // Release the audio file handle when leaving this player (navigate back / switch meeting), so a
+  // later delete of the recording isn't blocked by Windows still holding the file open.
+  useEffect(() => () => releaseAudioHandles(), [meeting.id])
   const current = tracks[active]
 
   return (
@@ -466,6 +486,7 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
           title={t('detail.delete')}
           className="text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10"
           onClick={async () => {
+            releaseAudioHandles() // free the recording's audio file so delete isn't blocked
             const ok = await window.api.meetings.delete(meeting.id)
             if (ok) onBack()
           }}

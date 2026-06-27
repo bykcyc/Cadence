@@ -4,6 +4,15 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.16] — 2026-06-17
+
+### Fixed
+- **Couldn't delete a recording that had been played ("file in use").** The built-in audio player kept
+  the recording's audio file (e.g. `mic.flac`) open, so deleting the recording — from the app, or even
+  by hand in Explorer — failed with "file in use" on Windows. Cadence now releases the audio file
+  handle when you leave a recording's player and again right before a delete, and the delete retries
+  briefly in case the OS frees the handle a moment later.
+
 ## [0.2.15] — 2026-06-16
 
 ### Added

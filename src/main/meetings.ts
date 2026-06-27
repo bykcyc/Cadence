@@ -4,6 +4,7 @@ import { join, normalize, sep } from 'node:path'
 import { getRecordsDir } from './settings'
 import { MEETING_SCHEMA_VERSION, type AudioFormat, type Meeting } from '@shared/types'
 import { mt } from './i18n'
+import { log } from './logger'
 
 export async function ensureRecordsDir(): Promise<string> {
   const dir = getRecordsDir()
@@ -172,8 +173,21 @@ export async function deleteMeeting(id: string): Promise<boolean> {
   const base = normalize(getRecordsDir())
   const target = normalize(meetingFolder(id))
   if (target === base || !target.startsWith(base + sep)) return false
-  await rm(target, { recursive: true, force: true })
-  return true
+  // On Windows the renderer's <audio> can keep the recording file (mic.flac etc.) open. The renderer
+  // releases it just before calling delete, but the OS may free the handle a beat later — so retry a
+  // few times on EBUSY/EPERM instead of failing the whole delete on the first locked attempt.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rm(target, { recursive: true, force: true })
+      return true
+    } catch (e) {
+      if (attempt >= 9) {
+        log('warn', `deleteMeeting: could not remove ${target}:`, e instanceof Error ? e.message : String(e))
+        return false
+      }
+      await new Promise((r) => setTimeout(r, 200))
+    }
+  }
 }
 
 export async function setProcessed(
