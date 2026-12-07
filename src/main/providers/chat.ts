@@ -3,11 +3,36 @@ import type { NotesProvider } from '@shared/types'
 import { currentApiKey, currentModel } from '@shared/notes'
 import { mt } from '../i18n'
 import { log } from '../logger'
+import {
+  captionKey,
+  describeRequestError,
+  httpErrorText,
+  providerLabel,
+  requestErrorText,
+  type ErrorText
+} from './llm-errors'
 
 const ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
   openrouter: 'https://openrouter.ai/api/v1/chat/completions',
   mistral: 'https://api.mistral.ai/v1/chat/completions'
+}
+
+/** The error for a mapped failure: the full message (notification, Notes, main.log) plus `caption`,
+ *  its short form for the dictation overlay ("DeepSeek: no balance"). */
+function llmError(provider: NotesProvider, text: ErrorText): Error & { caption: string } {
+  return Object.assign(new Error(mt(text.key, text.vars).trim()), {
+    caption: mt(captionKey(text.key), { provider: providerLabel(provider) })
+  })
+}
+
+/** A request that got no usable reply (timeout, lost network): a clean message for the user, the
+ *  technical detail for main.log. Other errors keep their own message. */
+function requestFailure(provider: NotesProvider, e: unknown): Error {
+  log('warn', `${provider} request failed: ${describeRequestError(e)}`)
+  const text = requestErrorText(provider, e)
+  if (text) return llmError(provider, text)
+  return e instanceof Error ? e : new Error(String(e))
 }
 
 /** Single-prompt chat completion via the configured provider (OpenAI-compatible).
@@ -29,34 +54,46 @@ export async function chatComplete(
         { role: 'user', content: prompt }
       ]
     : [{ role: 'user', content: prompt }]
-  const res = await fetch(ENDPOINTS[s.notesProvider], {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-      'X-Title': 'Cadence'
-    },
-    body: JSON.stringify({
-      model: currentModel(s),
-      messages,
-      temperature: opts.temperature ?? 0.3,
-      ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
-      stream: false
-    }),
-    signal: AbortSignal.timeout(180_000)
-  })
+  let res: Response
+  try {
+    res = await fetch(ENDPOINTS[s.notesProvider], {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        'X-Title': 'Cadence'
+      },
+      body: JSON.stringify({
+        model: currentModel(s),
+        messages,
+        temperature: opts.temperature ?? 0.3,
+        ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
+        stream: false
+      }),
+      signal: AbortSignal.timeout(180_000)
+    })
+  } catch (e) {
+    throw requestFailure(s.notesProvider, e)
+  }
   if (!res.ok) {
     const detail = await res.text().catch(() => '')
     // Keep the raw provider response in the log (it names the rejected key / exact reason), but
     // show the user a clean, actionable message — a bare "deepseek API 401: {json}" in the overlay
-    // just reads as "something's broken". 401/403 = the provider rejected the key itself.
+    // just reads as "something's broken". 402 = no balance, 429 = rate limit, 5xx = the provider.
     log('warn', `${s.notesProvider} API ${res.status}: ${detail.slice(0, 500)}`)
-    if (res.status === 401 || res.status === 403) {
-      throw new Error(mt('llm.errAuth', { provider: s.notesProvider, status: res.status }))
-    }
-    throw new Error(`${s.notesProvider} API ${res.status}: ${detail.slice(0, 200)}`)
+    throw llmError(s.notesProvider, httpErrorText(s.notesProvider, res.status, detail))
   }
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+  let data: { choices?: { message?: { content?: string } }[] }
+  try {
+    data = (await res.json()) as typeof data
+  } catch (e) {
+    if (e instanceof SyntaxError) {
+      // Never log the parser's message: it quotes the reply, which can hold the user's text.
+      log('warn', `${s.notesProvider} sent a reply that is not valid JSON`)
+      throw new Error(mt('llm.errEmpty'))
+    }
+    throw requestFailure(s.notesProvider, e) // the connection dropped while reading the reply
+  }
   const content = data.choices?.[0]?.message?.content?.trim()
   if (!content) throw new Error(mt('llm.errEmpty'))
   return content

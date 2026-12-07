@@ -14,6 +14,23 @@ export function formatDuration(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(ss)}` : `${m}:${pad(ss)}`
 }
 
+/** "4:00-6:00, 10:00-14:00" for [startSec, endSec] ranges: sorted, touching or overlapping ranges
+ *  merged, at most `max` shown (then ", …"). Invalid ranges are skipped. */
+export function formatTimeRanges(ranges: [number, number][], max = 4): string {
+  const valid = ranges
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b >= a)
+    .map(([a, b]): [number, number] => [a, b])
+    .sort((x, y) => x[0] - y[0])
+  const merged: [number, number][] = []
+  for (const [a, b] of valid) {
+    const last = merged[merged.length - 1]
+    if (last && a <= last[1] + 0.5) last[1] = Math.max(last[1], b)
+    else merged.push([a, b])
+  }
+  const shown = merged.slice(0, max).map(([a, b]) => `${formatDuration(a)}-${formatDuration(b)}`)
+  return merged.length > max ? `${shown.join(', ')}, …` : shown.join(', ')
+}
+
 export function formatDateTime(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso

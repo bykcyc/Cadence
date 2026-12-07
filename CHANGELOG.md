@@ -4,6 +4,143 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.20] - 2026-12-07
+
+### Added
+- **Quit asks first when something would be lost.** Quitting while a meeting is being recorded or
+  saved, or while a dictation is running, now shows a confirmation (Cancel is the default). After
+  "Stop and quit" the meeting audio is saved within 10 seconds and finished at the next start, and the
+  dictation's text recognized so far is copied to the clipboard and saved in the dictation history.
+  When Windows shuts down or restarts during a recording or a dictation, the audio recorded so far and
+  the dictation's text recognized so far are kept too.
+- **Unfinished recordings are repaired at startup.** A recording cut short by a crash, a power loss, a
+  Windows shutdown or a quit during the save is finished at the next start: real duration, FLAC files,
+  no leftover WAVs. Until that is done, Start is disabled, and the window and the tray show "Restoring
+  an unfinished recording…".
+- **Long dictations in toggle mode.** A dictation started with a toggle hotkey now runs for up to 60
+  minutes: it is recognized in 4.5-minute pieces while you keep talking, and the pieces are joined in
+  order. Hold mode still stops after 5 minutes. In the last 30 seconds before either limit the overlay
+  counts down.
+- **The speech model loads at launch for people who dictate.** When dictation is on and was used in
+  the last 14 days, the recognition model loads a few seconds after Cadence starts, so the first
+  dictation after boot does not wait for it. From then on it holds about 3.5 GB of video memory on the
+  GPU, or a few GB of RAM on the CPU.
+- **Recording problems are reported.** The tray warns when the disk is nearly full at Start, when the
+  audio can no longer be written (for example a full disk), and when the audio capture crashed (the
+  recording is then saved with what it got). Messages raised within a few seconds of each other are
+  shown in one notification.
+- **Live meters while recording.** Two small meters (Microphone, Meeting) under the record button show
+  that both tracks receive sound, and the tray tooltip shows the levels.
+- **Warnings when a track is not recording.** A banner in the window and one tray notification per
+  problem and recording: a track did not open or was disconnected, the selected microphone did not
+  open and the default one is recorded instead, no sound from the microphone for 15 seconds, or no
+  meeting audio for 3 minutes (90 seconds while you keep talking). The banner goes away when the
+  problem is gone.
+- **Each recording says which tracks worked.** meeting.json gets the optional `audio.tracks` field
+  (documented in API.md). The meeting list and the meeting view show "Microphone not recorded",
+  "Meeting audio not recorded", "Recorded with the default mic", or where a track cut off, dropped out or
+  could not be written any further (for example a full disk). The marks are kept when Cadence quits during
+  a recording or Windows shuts down; after a crash or a power loss they are missing.
+- **Recording follows device changes.** When the Windows default output or microphone changes during
+  a recording (headphones plugged in or out, a Bluetooth headset connecting) or a device disappears,
+  Cadence re-opens that track within a few seconds. The gap is filled with silence, so both tracks stay
+  aligned. Before, the meeting audio stayed on the old device and recorded silence after a switch.
+- **A warning when calls play on another device.** Windows has a default device and a default
+  communications device. When they differ, a call may play on a device Cadence does not record, so
+  Cadence warns at Start and in Settings: "Calls may play on X, but Cadence records Y".
+
+### Changed
+- **Clear reasons when the AI step fails.** When the provider refuses a request (for example DeepSeek's
+  402 "insufficient balance", a rejected key, a rate limit, a server error or no connection), a
+  dictation still pastes or copies its text without AI processing, a short reason appears under the
+  overlay icon, and the full reason comes as a notification. Meeting notes show the same messages. A
+  long dictation goes to the AI in parts, and a part that fails keeps its raw text.
+- **Hotkeys that overlap.** A toggle hotkey made of modifier keys only, such as Ctrl+Win, now fires
+  when the keys are released, and not at all when another key joined: Win+Ctrl+Left switches the
+  desktop without starting a dictation. When one hotkey contains another (Ctrl+Space and
+  Ctrl+Alt+Space), the longer one wins. Settings rejects a hotkey that is already in use, and Esc
+  cancels the key capture.
+- **"Saving the recording…" instead of "Stopping…".** While a recording is being saved, the tray and
+  the record button now say "Saving the recording…".
+
+- **The selected microphone falls back to the default one.** If the selected microphone is missing or
+  busy, Cadence records the default microphone and says so. Before, the microphone track stayed
+  silently empty. Dictation and the level check in Settings use the same fallback, and a dictation
+  recorded with the default microphone says so under the overlay icon.
+- **"Recording" means audio is arriving.** A start switches to "recording" only once a real track
+  delivers sound. If the capture does not answer, the start is cancelled with a message instead of
+  recording nothing.
+- **Device settings show what is really recorded.** The output device picker, which never had any
+  effect, is replaced by a line naming the system audio device (the Windows default output), and the
+  microphone list shows which devices "Default" and "Communications" stand for.
+- **System audio is captured by Electron itself.** The electron-audio-loopback package is gone: one
+  display-media handler, registered at startup, provides the loopback of the default output.
+
+### Fixed
+- **A stale result can no longer end a new dictation.** Every piece of dictation audio carries its
+  session, so a late, empty result of an earlier dictation can no longer end, overwrite or paste into
+  the current one. A press within 3 seconds after a dictation stopped by itself is ignored: it was
+  meant to stop that one.
+- **Saving a recording can no longer hang or fail silently.** A failure to write the audio is caught
+  and reported, recordings longer than about 12 hours (4 GB) are kept, and a FLAC or mix step that
+  hangs is stopped after a time limit instead of blocking the save.
+- **A crash of the capture window during a dictation.** The dictation now ends at once with the text
+  recognized before the crash and a notice that the rest was not recorded. Before, the overlay went
+  on showing "recording", and up to an hour of speech ended as a clean "done" with only part of the
+  text, or none, pasted.
+- **A dictation pressed before Cadence is ready.** A dictation hotkey pressed while the capture window
+  is not ready (in the first seconds after launch, or right after that window crashed) now shows
+  "Capture unavailable" at once. Before, nothing was recorded and the press ended as an empty result
+  or, 15 seconds after the release, as "No audio came from the microphone".
+- **A start that never got any audio leaves no meeting behind.** When the capture does not answer or
+  both devices fail to open, the empty folder is removed instead of listing a meeting with the seconds the
+  start took as its length.
+- **Stop works on a slow start.** The window's Stop button, offered after 4 seconds of starting, now also
+  cancels a start that is still preparing, as the tray's Stop does.
+
+## [0.2.19] - 2026-12-07
+
+### Added
+- **Partial transcripts are marked.** Recognition works in 2-minute pieces. When some of them fail, the
+  transcript is still saved, but a notice above the text now says which parts are missing (for example
+  "2 of 37 pieces failed: 4:00-6:00"), and the meeting list shows an amber marker. Before, failed pieces
+  were skipped silently. Notes made from such a transcript are marked too. The new `partial` field is
+  documented in API.md.
+- **Failures now reach the log.** Microphone and system-audio start errors (with the device and the exact
+  error), every step of saving a recording, the recognition engine's output around a failure, setup
+  errors, errors in the app window and window crashes are written to main.log. Before, most of them were
+  lost in the installed app, so empty microphone tracks and a stalled save could not be explained.
+
+### Changed
+- **Truthful GPU status.** The "recognition runs on the CPU" warning now appears only when GPU mode is on
+  and the model really loaded on the CPU, and it names the actual cause (CUDA did not start) instead of
+  claiming that no NVIDIA GPU was found. Before, the status was read before the model had loaded, so a
+  CUDA failure during loading went unnoticed.
+- **A silent recording no longer gets an empty "done" transcript.** If nothing at all was recognized, the
+  transcript shows "No speech was recognized: the recording is empty or silent." and automatic notes are
+  skipped.
+
+### Fixed
+- **Saving a recording is safer.** The WAV files are deleted only after meeting.json points at the FLAC
+  files, so quitting during the save no longer leaves a meeting pointing at deleted audio. A rename made
+  while the recording was being saved is kept. While a recording is being saved, the tray shows
+  "Stopping…" instead of a Start item that did nothing.
+- **Start and stop edge cases.** A Stop pressed while a recording is starting cancels it cleanly and
+  releases the microphone. The start/stop safety timers no longer act on a newer recording. A failed
+  start no longer leaves an empty 0:00 meeting behind. If the recording window crashes, the recording is
+  saved and the window reloads, instead of every later recording coming out empty.
+- **Read-aloud follow-ups.** A read-aloud cut off midway is now logged with its cause, and a read-aloud
+  environment broken by an interrupted update repairs itself on the next use.
+
+## [0.2.18] - 2026-12-07
+
+### Fixed
+- **Read-aloud stopped working (HTTP 403).** Since October 2026 Microsoft's speech service rejects
+  edge-tts 7.2.x. Cadence now requires edge-tts 7.4.2 and upgrades an existing read-aloud environment
+  automatically on start: it used to check only that the module imports, so old environments were never
+  updated. A failed read-aloud now shows the error icon in the overlay and writes the reason (the
+  edge-tts error output) to the log.
+
 ## [0.2.17] - 2026-12-07
 
 ### Changed

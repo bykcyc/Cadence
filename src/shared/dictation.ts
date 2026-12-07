@@ -19,3 +19,9 @@ Rules:
 
 Transcript:
 {{text}}`
+
+/** m:ss for the dictation overlay's countdown, from whole seconds left (5 -> "0:05"). */
+export function formatCountdown(sec: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0))
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}

@@ -44,6 +44,7 @@ def _wire_cuda_dlls():
     return added
 
 
+_CUDA_DIRS = []
 if WANT_GPU:
     _CUDA_DIRS = _wire_cuda_dlls()
     print(f"[onnx-worker] wired {len(_CUDA_DIRS)} CUDA dll dir(s)", flush=True)
@@ -71,8 +72,11 @@ logging.basicConfig(level=logging.WARNING)
 ASR_MODEL = os.environ.get("PARAKEET_ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
 ASR_CHUNK_SECONDS = float(os.environ.get("ASR_CHUNK_SECONDS", "120"))
 PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"] if WANT_GPU else ["CPUExecutionProvider"]
-# Resolved when the model loads — CUDA can be requested but still fall back to CPU (no driver, etc.).
-_device = "cuda" if WANT_GPU else "cpu"
+DEVICE_REQUESTED = "cuda" if WANT_GPU else "cpu"
+# The device the model really runs on. With a GPU request it is unknown (None) until the model has
+# loaded, because CUDA can be requested and still fall back to the CPU (no driver, missing DLLs).
+# Without one it is "cpu" from the start.
+_device: Optional[str] = None if WANT_GPU else "cpu"
 
 _asr = None
 _asr_lock = threading.Lock()
@@ -99,6 +103,46 @@ def _find_sessions(obj, seen=None, depth=0):
     return out
 
 
+def _cuda_fallback_reason(available) -> str:
+    """Best guess why a GPU request ended up on the CPU (onnxruntime's own error, if any, is on
+    stderr just before this)."""
+    if "CUDAExecutionProvider" not in available:
+        return (
+            "this onnxruntime has no CUDA provider (is the CPU-only onnxruntime package installed "
+            "next to onnxruntime-gpu?)"
+        )
+    if not _CUDA_DIRS:
+        return "no nvidia CUDA/cuDNN DLL folders were found in this venv"
+    return (
+        "the CUDA provider failed to initialize (NVIDIA driver, CUDA 12 or cuDNN 9 libraries); "
+        "see the onnxruntime messages above"
+    )
+
+
+def _resolve_device(model) -> str:
+    """Which device the loaded model's sessions really use: "cuda", "cpu", or "unknown" when no
+    onnxruntime session could be found to inspect. Prints one clear line when a GPU request fell
+    back to the CPU."""
+    if not WANT_GPU:
+        return "cpu"
+    sessions = _find_sessions(model)
+    if not sessions:
+        print("[onnx-worker] could not inspect the model's onnxruntime sessions; device unknown", flush=True)
+        return "unknown"
+    if any("CUDAExecutionProvider" in s.get_providers() for s in sessions):
+        return "cuda"
+    try:
+        available = ort.get_available_providers()
+    except Exception as e:  # noqa: BLE001
+        available = [f"<error: {e}>"]
+    print(
+        f"[onnx-worker] CUDA unavailable, running on CPU; providers={available}; "
+        f"reason: {_cuda_fallback_reason(available)}",
+        flush=True,
+    )
+    return "cpu"
+
+
 def get_asr():
     """Load the Parakeet ONNX model (with token-level timestamps), once, thread-safe. On the GPU
     path, resolves the actual device from the sessions (CUDA may fall back to CPU silently)."""
@@ -112,15 +156,15 @@ def get_asr():
                     m = onnx_asr.load_model(ASR_MODEL, providers=PROVIDERS).with_timestamps()
                 except TypeError:  # older onnx-asr without a providers kwarg
                     m = onnx_asr.load_model(ASR_MODEL).with_timestamps()
-                if WANT_GPU:
-                    on_cuda = any(
-                        "CUDAExecutionProvider" in s.get_providers() for s in _find_sessions(m)
-                    )
-                    _device = "cuda" if on_cuda else "cpu"
-                    print(f"[onnx-worker] model loaded, device={_device}", flush=True)
+                # Device first, then the model: /health must never say "loaded" with no device.
+                _device = _resolve_device(m)
                 _asr = m
+                _asr_error = None
+                # Electron reads this line (and /health) to learn the device; keep the format.
+                print(f"[onnx-worker] model loaded, device={_device}", flush=True)
             except Exception as e:  # noqa: BLE001
                 _asr_error = str(e)
+                print(f"[onnx-worker] model load failed: {type(e).__name__}: {e}", flush=True)
                 raise
     return _asr
 
@@ -136,6 +180,10 @@ class TranscribeReq(BaseModel):
 def health():
     return {
         "status": "ok",
+        # What --device asked for: "cuda" or "cpu".
+        "device_requested": DEVICE_REQUESTED,
+        # What the model really runs on. null while a GPU start is still loading the model: only
+        # then is it known whether CUDA bound or fell back to the CPU.
         "device": _device,
         "asr_model": ASR_MODEL,
         "asr_loaded": _asr is not None,
@@ -229,7 +277,10 @@ def _transcribe_stream(model, audio_path: str):
                 ) + "\n"
             except Exception as e2:  # noqa: BLE001
                 logging.warning("transcribe failed: %s", e2)
-                yield json.dumps({"type": "result", "data": {"text": "", "words": [], "segments": []}}) + "\n"
+                # An error, not an empty "successful" transcript: nothing was recognized.
+                yield json.dumps(
+                    {"type": "error", "message": f"recognition failed: {e2} (the audio could not be read as WAV: {e})"}
+                ) + "\n"
             return
 
         # Chunk long audio so the O(n^2) Conformer encoder fits in memory. onnx-asr has no
@@ -238,6 +289,7 @@ def _transcribe_stream(model, audio_path: str):
         n_chunks = max(1, math.ceil(nframes / float(frames_per_chunk)))
         all_text, all_words = [], []
         failed, last_err = 0, ""
+        failed_ranges = []  # [startSec, endSec] of each chunk that failed
         for i in range(n_chunks):
             a = i * frames_per_chunk
             b = min((i + 1) * frames_per_chunk, nframes)
@@ -269,6 +321,7 @@ def _transcribe_stream(model, audio_path: str):
             except Exception as e:  # noqa: BLE001
                 failed += 1
                 last_err = str(e)
+                failed_ranges.append([round(a / sr, 1), round(b / sr, 1)])
                 logging.warning("transcribe chunk %d/%d failed: %s", i + 1, n_chunks, e)
             finally:
                 try:
@@ -280,11 +333,14 @@ def _transcribe_stream(model, audio_path: str):
             # Nothing was recognized at all — report it instead of a silently empty transcript.
             yield json.dumps({"type": "error", "message": f"recognition failed for all {n_chunks} chunks: {last_err}"}) + "\n"
             return
+        data = {"text": " ".join(all_text), "words": all_words, "segments": _to_segments(all_words)}
         if failed:
             logging.warning("transcribe: %d of %d chunks failed (partial transcript)", failed, n_chunks)
-        yield json.dumps(
-            {"type": "result", "data": {"text": " ".join(all_text), "words": all_words, "segments": _to_segments(all_words)}}
-        ) + "\n"
+            # Electron marks the transcript as partial and shows where the gaps are.
+            data["failed_chunks"] = failed
+            data["total_chunks"] = n_chunks
+            data["failed_ranges"] = failed_ranges
+        yield json.dumps({"type": "result", "data": data}) + "\n"
     except Exception as e:  # noqa: BLE001 — surface as a stream error line so the client can react
         logging.warning("transcribe stream failed: %s", e)
         yield json.dumps({"type": "error", "message": str(e)}) + "\n"
@@ -341,10 +397,8 @@ def main():
     if args.warmup:
         threading.Thread(target=lambda: get_asr(), daemon=True).start()
 
-    print(
-        f"[onnx-worker] starting on {args.host}:{args.port} device={_device} (requested {args.device})",
-        flush=True,
-    )
+    # The device in use is printed later, in the "model loaded, device=" line.
+    print(f"[onnx-worker] starting on {args.host}:{args.port}, requested device {args.device}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

@@ -16,13 +16,21 @@ import {
   Circle,
   Trash2
 } from 'lucide-react'
-import type { JobKind, Meeting, TranscriptFile, TranscriptSegment } from '@shared/types'
+import type {
+  ArtifactState,
+  JobKind,
+  Meeting,
+  TranscriptFile,
+  TranscriptPartial,
+  TranscriptSegment
+} from '@shared/types'
 import { currentApiKey } from '@shared/notes'
 import { useApp, jobKey } from '../state/app'
-import { formatDuration, formatDateTime, formatRelativeDay } from '../lib/format'
+import { formatDuration, formatDateTime, formatRelativeDay, formatTimeRanges } from '../lib/format'
 import { mediaUrl } from '../lib/media'
 import { cn } from '../lib/cn'
 import { Badge, Button, Card, IconButton, Spinner, Toggle } from '../components/ui'
+import { TrackBadges } from '../components/TrackBadges'
 
 /** A job that is running or waiting in the (one-at-a-time) ML queue. */
 function isBusy(status: string | undefined): boolean {
@@ -73,7 +81,7 @@ function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
     key: JobKind
     label: string
     icon: typeof FileText
-    artifact: { status: string }
+    artifact: ArtifactState
     run: () => Promise<void>
     disabled?: boolean
     title?: string
@@ -111,11 +119,13 @@ function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
         const running = jobBusy(job, it.artifact.status)
         const done = it.artifact.status === 'done'
         const error = it.artifact.status === 'error'
+        // A transcript with gaps (some chunks failed in recognition): done, but flagged.
+        const partial = done && it.artifact.partial === true
         const Icon = it.icon
         return (
           <button
             key={it.key}
-            title={it.title}
+            title={partial ? t('transcript.partialTip') : it.title}
             disabled={running || it.disabled}
             onClick={(e) => {
               e.stopPropagation()
@@ -123,15 +133,19 @@ function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
             }}
             className={cn(
               'app-no-drag inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40',
-              done
-                ? 'bg-emerald-50 text-emerald-600 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300'
-                : error
-                  ? 'bg-red-50 text-red-500 hover:bg-red-100 dark:bg-red-500/15 dark:text-red-300'
-                  : 'bg-neutral-100 text-neutral-500 hover:bg-neutral-200 hover:text-neutral-800 dark:bg-neutral-700/60 dark:text-neutral-300 dark:hover:bg-neutral-700'
+              partial
+                ? 'bg-amber-50 text-amber-600 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300'
+                : done
+                  ? 'bg-emerald-50 text-emerald-600 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300'
+                  : error
+                    ? 'bg-red-50 text-red-500 hover:bg-red-100 dark:bg-red-500/15 dark:text-red-300'
+                    : 'bg-neutral-100 text-neutral-500 hover:bg-neutral-200 hover:text-neutral-800 dark:bg-neutral-700/60 dark:text-neutral-300 dark:hover:bg-neutral-700'
             )}
           >
             {running ? (
               <Spinner className="h-3.5 w-3.5" />
+            ) : partial ? (
+              <AlertCircle className="h-3.5 w-3.5" />
             ) : done ? (
               <Check className="h-3.5 w-3.5" />
             ) : (
@@ -281,13 +295,14 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
             {meeting.title}
           </div>
         )}
-        <div className="mt-0.5 flex items-center gap-2 text-xs text-neutral-500">
+        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500">
           <span>{formatRelativeDay(meeting.createdAt)}</span>
           <span className="text-neutral-300 dark:text-neutral-600">•</span>
           <span className="inline-flex items-center gap-1 tabular-nums">
             <Clock className="h-3 w-3" />
             {formatDuration(meeting.durationSec)}
           </span>
+          <TrackBadges meeting={meeting} />
         </div>
       </div>
 
@@ -478,7 +493,10 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
               </IconButton>
             </h1>
           )}
-          <p className="text-sm text-neutral-500">{formatDateTime(meeting.createdAt)}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-sm text-neutral-500">{formatDateTime(meeting.createdAt)}</p>
+            <TrackBadges meeting={meeting} />
+          </div>
         </div>
         <label className="flex items-center gap-2 text-sm text-neutral-600 dark:text-neutral-300">
           {t('detail.processed')}
@@ -655,10 +673,11 @@ function MlBanner(): ReactNode {
       </div>
     )
   }
-  if (ml.status === 'ready' && ml.device === 'cpu' && settings?.asrDevice === 'gpu') {
-    // GPU mode is selected but CUDA didn't bind (no NVIDIA GPU / driver) → the worker fell back to
-    // the CPU. That's a genuine misconfiguration worth flagging. The default CPU mode running on the
-    // CPU is expected and shows no banner.
+  if (settings?.asrDevice === 'gpu' && ml.asrResolvedDevice === 'cpu') {
+    // GPU mode is selected, but once the model loaded its sessions were on the CPU: CUDA did not
+    // start (driver, CUDA/cuDNN libraries, no NVIDIA GPU). The reason is in main.log. The resolved
+    // device is known only after the model has loaded, and is cleared when the worker stops, so a
+    // starting worker never shows this. The default CPU mode on the CPU shows no banner.
     return (
       <div className="mb-4 flex items-center gap-2 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-700 dark:bg-amber-500/15 dark:text-amber-200">
         <AlertCircle className="h-4 w-4 shrink-0" />
@@ -756,6 +775,25 @@ function TranscriptView({ file, meeting }: { file: TranscriptFile; meeting: Meet
           </div>
         ))}
       </div>
+    </div>
+  )
+}
+
+/** Some chunks of the recording failed in recognition: say how many and which time ranges are
+ *  missing from the transcript. */
+function PartialNotice({ partial }: { partial: TranscriptPartial }): ReactNode {
+  const { t } = useApp()
+  const ranges = formatTimeRanges(Array.isArray(partial.failedRanges) ? partial.failedRanges : [])
+  return (
+    <div className="mb-3 flex items-start gap-2 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-700 dark:bg-amber-500/15 dark:text-amber-200">
+      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+      <span>
+        {t('transcript.partial', {
+          failed: partial.failedChunks,
+          total: partial.totalChunks,
+          ranges: ranges || '?'
+        })}
+      </span>
     </div>
   )
 }
@@ -880,7 +918,12 @@ function TranscriptSection({ meeting }: { meeting: Meeting }): ReactNode {
           <span>{activeArtifact.error ?? activeJob?.message ?? t('common.error')}</span>
         </div>
       ) : active ? (
-        <TranscriptView file={active} meeting={meeting} />
+        <>
+          {typeof active.partial?.failedChunks === 'number' && (
+            <PartialNotice partial={active.partial} />
+          )}
+          <TranscriptView file={active} meeting={meeting} />
+        </>
       ) : (
         <div className="flex flex-col items-center gap-2 py-10 text-center text-sm text-neutral-500">
           <Wand2 className="h-7 w-7 text-neutral-300" />

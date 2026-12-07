@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Check, AlertCircle, Loader2 } from 'lucide-react'
 import type { DictationState } from '@shared/types'
+import { formatCountdown } from '@shared/dictation'
 
 // Per-bar sensitivity so the meter looks like a natural waveform (taller in the middle).
 const BAR_WEIGHTS = [0.5, 0.78, 1, 0.78, 0.5]
@@ -44,6 +45,12 @@ export default function Overlay(): ReactNode {
 
   const visible = state.phase !== 'idle'
   const recording = state.phase === 'recording'
+  // One short line under the icon: the countdown of the last 30 s before the recording stops by
+  // itself, otherwise a note from main (that the speech model is still loading, that the default
+  // microphone is recorded instead of the selected one, or the reason of an error such as "DeepSeek:
+  // no balance"). It is cut to the 200 px window if it is ever longer.
+  const countdown = typeof state.remainingSec === 'number'
+  const caption = countdown ? formatCountdown(state.remainingSec ?? 0) : state.caption
 
   return (
     <div className="flex h-screen w-screen items-center justify-center overflow-hidden bg-transparent">
@@ -67,6 +74,19 @@ export default function Overlay(): ReactNode {
             <div className="relative flex h-14 w-14 items-center justify-center rounded-full bg-neutral-900/90 text-white shadow-2xl ring-1 ring-white/10 backdrop-blur-xl">
               {recording ? <LevelBars level={level} /> : <StatusIcon phase={state.phase} />}
             </div>
+            {caption && (
+              <span
+                className={`absolute left-1/2 top-full mt-1.5 max-w-[192px] -translate-x-1/2 truncate rounded-full bg-neutral-900/90 px-2 py-0.5 text-[11px] font-medium leading-4 shadow-lg ring-1 ring-white/10 ${
+                  countdown
+                    ? 'tabular-nums text-amber-300'
+                    : state.phase === 'error'
+                      ? 'text-red-300'
+                      : 'text-neutral-200'
+                }`}
+              >
+                {caption}
+              </span>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

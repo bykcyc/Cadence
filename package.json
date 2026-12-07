@@ -1,6 +1,6 @@
 {
   "name": "transcriber",
-  "version": "0.2.17",
+  "version": "0.2.20",
   "description": "Cadence — private, local-first meeting recorder, transcription, dictation & read-aloud for Windows.",
   "author": "Jurijs Ivanenko",
   "license": "MIT",
@@ -20,7 +20,6 @@
   "dependencies": {
     "@electron-toolkit/utils": "^4.0.0",
     "chokidar": "^3.6.0",
-    "electron-audio-loopback": "^1.0.5",
     "electron-store": "^8.2.0",
     "ffmpeg-static": "^5.2.0",
     "fluent-ffmpeg": "^2.1.3",

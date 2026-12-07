@@ -38,7 +38,8 @@ const initialRecording: RecordingState = {
   status: 'idle',
   meetingId: null,
   startedAt: null,
-  durationSec: 0
+  durationSec: 0,
+  repairing: false
 }
 
 function applyTheme(theme: AppSettings['theme']): void {
@@ -63,7 +64,12 @@ export function AppProvider({ children }: { children: ReactNode }): ReactNode {
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [meetings, setMeetings] = useState<Meeting[]>([])
   const [recording, setRecording] = useState<RecordingState>(initialRecording)
-  const [ml, setMl] = useState<MlState>({ status: 'idle', message: '', device: null, progress: null })
+  const [ml, setMl] = useState<MlState>({
+    status: 'idle',
+    message: '',
+    asrResolvedDevice: null,
+    progress: null
+  })
   const [jobs, setJobs] = useState<Record<string, JobProgress>>({})
   const [loading, setLoading] = useState(true)
 

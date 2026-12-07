@@ -21,6 +21,18 @@ export function getHistory(): DictationHistoryItem[] {
   return store.get('items')
 }
 
+/** True when the newest saved dictation result is less than `ms` old (the speech model is prewarmed
+ *  at launch only for people who dictate). */
+export function dictatedWithin(ms: number, now = Date.now()): boolean {
+  try {
+    const newest = store?.get('items')[0]
+    const at = newest ? Date.parse(newest.at) : NaN
+    return Number.isFinite(at) && now - at < ms
+  } catch {
+    return false
+  }
+}
+
 export function clearHistory(): void {
   store.set('items', [])
 }

@@ -1,12 +1,28 @@
 import { BrowserWindow, shell, nativeTheme } from 'electron'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { is } from '@electron-toolkit/utils'
 import type { AppSettings } from '@shared/types'
 import { resourcePath } from './resources'
+import { log } from './logger'
+import { RepeatFilter } from './repeat-filter'
+import { recordingStore } from './state'
 
 let mainWindow: BrowserWindow | null = null
 let quitting = false
 let themeListenerAttached = false
+// Renderer warnings/errors forwarded to main.log: the same text at most once per 10 s (backing off
+// to once an hour while it keeps repeating), and at most 30 lines per 10 s overall, so a renderer
+// stuck in a loop can't flood the log during a days-long tray session.
+const rendererConsole = new RepeatFilter(10_000, 30)
+// Told when the main window's page process is gone (the recorder: meeting capture runs there).
+const rendererGoneListeners: Array<() => void> = []
+// When the page was last reloaded after its process was gone (0 = never).
+let lastGoneReload = 0
+
+/** Subscribe to the main window's page process going away (crash, kill, out of memory). */
+export function onRendererGone(fn: () => void): void {
+  rendererGoneListeners.push(fn)
+}
 
 function overlayColors(dark: boolean): { color: string; symbolColor: string; height: number } {
   return dark
@@ -98,12 +114,59 @@ export function createMainWindow(show = true): BrowserWindow {
     return { action: 'deny' }
   })
 
-  // Forward renderer console to the main process for debugging (dev only).
-  if (is.dev) {
-    mainWindow.webContents.on('console-message', (_e, _level, message) => {
+  // Renderer console (Electron 33: level 0 verbose, 1 info, 2 warning, 3 error). Warnings and errors
+  // go to main.log, since console output is lost in a packaged build; lower levels are printed in
+  // dev only, as before.
+  mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+    if (level >= 2) {
+      const where = sourceId ? ` (${basename(sourceId.split('?')[0])}:${line})` : ''
+      const text = `${message.slice(0, 500)}${where}`
+      const pass = rendererConsole.check(text)
+      if (!pass) return
+      const notes = [
+        pass.repeats ? `repeated ${pass.repeats} more times` : '',
+        pass.rateDropped ? `${pass.rateDropped} other renderer messages dropped` : ''
+      ].filter(Boolean)
+      log(
+        level >= 3 ? 'error' : 'warn',
+        `renderer: ${text}${notes.length ? ` [${notes.join('; ')}]` : ''}`
+      )
+    } else if (is.dev) {
       console.log('[renderer]', message)
-    })
-  }
+    }
+  })
+
+  // Meeting capture runs in this renderer. If it crashes or hangs, capture just stops (no 'error'
+  // or 'stopped' event), so record why, and whether a recording was running. When it is gone, the
+  // recorder saves what it got (listener) and the page is reloaded.
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    log(
+      details.reason === 'clean-exit' ? 'warn' : 'error',
+      `renderer gone: ${details.reason} (exit code ${details.exitCode}), recorder ${recordingStore.get().status}`
+    )
+    for (const fn of rendererGoneListeners) fn()
+    if (quitting) return
+    // Reload the page: until then the window stays blank and nothing can be recorded. Not again
+    // within a minute of the last such reload, so a page that keeps crashing can't loop.
+    const now = Date.now()
+    if (now - lastGoneReload < 60_000) {
+      log('error', 'renderer gone again within a minute of its reload: not reloading, restart the app')
+      return
+    }
+    lastGoneReload = now
+    setTimeout(() => {
+      const win = getMainWindow()
+      if (!win || quitting) return
+      log('info', 'renderer: reloading the page after its process was gone')
+      win.webContents.reload()
+    }, 1000)
+  })
+  mainWindow.webContents.on('unresponsive', () => {
+    log('warn', `renderer not responding, recorder ${recordingStore.get().status}`)
+  })
+  mainWindow.webContents.on('responsive', () => {
+    log('info', 'renderer responding again')
+  })
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])

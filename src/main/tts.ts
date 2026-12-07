@@ -9,6 +9,7 @@ import { ensureTtsPython } from './ml-manager'
 import { resolveVoice } from '@shared/tts-voices'
 import { copySelection } from './inject'
 import { getMainWindow } from './windows'
+import { flashOverlayError } from './overlay'
 import { log } from './logger'
 
 // Read-aloud of the selected text via Edge online voices (the `edge-tts` CLI from the venv).
@@ -69,8 +70,10 @@ async function startTts(): Promise<void> {
     const voice = resolveVoice(s.ttsLang, text, s.ttsVoice) // chosen voice (if it matches the lang), else the language default
     await writeFile(inTxt, text, 'utf8')
 
-    await new Promise<void>((resolve) => {
-      proc = spawn(
+    // Keep the tail of edge_tts's stderr: that's where an HTTP 403 / network error shows up.
+    const errTail: string[] = []
+    const exitCode = await new Promise<number | null>((resolve) => {
+      const child = spawn(
         py,
         [
           '-m',
@@ -85,30 +88,48 @@ async function startTts(): Promise<void> {
         ],
         { windowsHide: true }
       )
-      proc.on('close', () => {
-        proc = null
-        resolve()
+      proc = child
+      child.stderr?.on('data', (b: Buffer) => {
+        for (const line of b.toString().split(/\r?\n/)) {
+          const t = line.trim()
+          if (!t) continue
+          errTail.push(t.slice(0, 300))
+          if (errTail.length > 6) errTail.shift()
+        }
       })
-      proc.on('error', (e) => {
+      child.on('close', (code) => {
+        if (proc === child) proc = null
+        resolve(code)
+      })
+      child.on('error', (e) => {
         log('warn', 'tts: edge_tts spawn error:', String(e))
-        proc = null
-        resolve()
+        if (proc === child) proc = null
+        resolve(null)
       })
     })
 
     if (gen !== myGen) return // stopped / superseded during synth
     const mp3 = await readFile(outMp3).catch(() => null)
     if (!mp3 || mp3.length === 0) {
-      log('warn', 'tts: empty audio from edge_tts')
+      log('warn', `tts: no audio from edge_tts (exit ${exitCode}, voice ${voice}):`, errTail.join(' | ') || '(no stderr)')
       speaking = false
+      flashOverlayError('read-aloud failed')
       return
+    }
+    if (exitCode !== 0) {
+      // edge-tts sends long text in several requests; a later one can fail (403/429, dropped
+      // connection) after earlier audio was written. Play what we have, but leave the cause in the log.
+      log('warn', `tts: edge_tts exited ${exitCode} after ${mp3.length} bytes of audio (voice ${voice}), playback may be cut short:`, errTail.join(' | ') || '(no stderr)')
     }
     // Hand the MP3 bytes to the renderer to play (Chromium decodes MP3 natively).
     send(IPC.ttsPlay, mp3.buffer.slice(mp3.byteOffset, mp3.byteOffset + mp3.byteLength))
     // speaking stays true until the renderer reports playback ended (IPC.ttsEnded)
   } catch (e) {
     log('error', 'tts failed:', e instanceof Error ? e.message : String(e))
-    if (gen === myGen) speaking = false // don't clobber a newer run
+    if (gen === myGen) {
+      speaking = false // don't clobber a newer run
+      flashOverlayError('read-aloud failed')
+    }
   } finally {
     if (inTxt) await rm(inTxt, { force: true }).catch(() => {})
     if (outMp3) await rm(outMp3, { force: true }).catch(() => {})

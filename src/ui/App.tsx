@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { AppProvider, useApp } from './state/app'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
+import { CaptureAlerts } from './components/CaptureAlerts'
 import { MeetingsScreen } from './screens/Meetings'
 import { SettingsScreen } from './screens/Settings'
 import type { View } from './types'
@@ -52,8 +53,11 @@ function Shell(): ReactNode {
       <TitleBar />
       <div className="flex min-h-0 flex-1">
         <Sidebar view={view} onView={setView} />
-        <main className="min-w-0 flex-1 overflow-hidden bg-neutral-50 dark:bg-neutral-950/40">
-          {view === 'meetings' ? <MeetingsScreen /> : <SettingsScreen />}
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-neutral-50 dark:bg-neutral-950/40">
+          <CaptureAlerts />
+          <div className="min-h-0 flex-1">
+            {view === 'meetings' ? <MeetingsScreen /> : <SettingsScreen />}
+          </div>
         </main>
       </div>
       <Welcome />

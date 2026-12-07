@@ -5,8 +5,17 @@ import { Button, Card, Spinner, Toggle } from '../components/ui'
 import { ModelPickerModal } from '../components/ModelPicker'
 import { cn } from '../lib/cn'
 import { startLevelMonitor, type LevelMonitor } from '../recorder/monitor'
+import {
+  audioEntries,
+  outputSplit,
+  realDevices,
+  roleName,
+  type DeviceEntry
+} from '../recorder/devices'
 import { DEFAULT_NOTES_PROMPT, DEFAULT_MODELS } from '@shared/notes'
 import { DEFAULT_POLISH_PROMPT } from '@shared/dictation'
+import { findDuplicate, isModifierOnly } from '@shared/hotkey-chords'
+import { captureAlertMessage, meterFraction } from '@shared/capture-alerts'
 import { LOCALES, TRANSLATE_LANGUAGES } from '@shared/i18n'
 import { TTS_VOICES } from '@shared/tts-voices'
 import { DONATE_URL } from '@shared/links'
@@ -105,54 +114,155 @@ function LevelBar({ value, label }: { value: number; label: string }): ReactNode
     <div className="flex items-center gap-2">
       <span className="w-14 text-xs text-neutral-500">{label}</span>
       <div className="h-2 flex-1 overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-700">
+        {/* Same log scale as the meters during a recording: an empty bar is a silent track. */}
         <div
           className="h-full rounded-full bg-accent-500 transition-[width] duration-75"
-          style={{ width: `${Math.round(value * 100)}%` }}
+          style={{ width: `${Math.round(meterFraction(value) * 100)}%` }}
         />
       </div>
     </div>
   )
 }
 
+type HotkeySetting = 'dictateHotkey' | 'polishHotkey' | 'translateHotkey' | 'ttsHotkey'
+
+const HOTKEY_FIELDS: { key: HotkeySetting; label: string }[] = [
+  { key: 'dictateHotkey', label: 'field.hotkeyDictate' },
+  { key: 'polishHotkey', label: 'field.hotkeyPolish' },
+  { key: 'translateHotkey', label: 'field.hotkeyTranslate' },
+  { key: 'ttsHotkey', label: 'field.ttsHotkey' }
+]
+
+/** Every hotkey except `self`, named by its field: a field refuses keys another one already uses. */
+function otherHotkeys(
+  settings: AppSettings,
+  self: HotkeySetting,
+  t: (key: string) => string
+): { name: string; keys: number[] }[] {
+  return HOTKEY_FIELDS.filter((f) => f.key !== self).map((f) => ({
+    name: t(f.label),
+    keys: settings[f.key].keys
+  }))
+}
+
 function HotkeyField({
   binding,
+  others,
   onChange
 }: {
   binding: HotkeyBinding
+  others: { name: string; keys: number[] }[]
   onChange: (b: HotkeyBinding) => void
 }): ReactNode {
   const { t } = useApp()
   const [capturing, setCapturing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // The capture is global (main listens to every key): it must end with the field, also when the
+  // screen is left mid-capture.
+  const capturingRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (capturingRef.current) void window.api.dictation.cancelHotkeyCapture()
+    }
+  }, [])
+  useEffect(() => {
+    if (!capturing) return
+    const onKey = (e: KeyboardEvent): void => {
+      // The chord's keys must not reach the focused capture button: Space or Enter would click it,
+      // and a click cancels the capture (or, after it, starts a new one).
+      e.preventDefault()
+      if (e.key === 'Escape') void window.api.dictation.cancelHotkeyCapture()
+    }
+    // Closing the window to the tray, minimizing it or switching to another app ends the capture:
+    // it is global, so it would otherwise take the next chord typed anywhere.
+    const onBlur = (): void => void window.api.dictation.cancelHotkeyCapture()
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [capturing])
   const capture = async (): Promise<void> => {
+    if (capturingRef.current) {
+      // A second click cancels, like Esc.
+      void window.api.dictation.cancelHotkeyCapture()
+      return
+    }
+    capturingRef.current = true
     setCapturing(true)
+    setError(null)
     try {
       const res = await window.api.dictation.captureHotkey()
-      if (res) onChange({ ...binding, keys: res.keys, label: res.label })
+      if (!res || !mountedRef.current) return
+      // A chord that took the focus away (Alt+Tab, Win+D) left the window: it is not a hotkey.
+      // The focus change can land just after the keys come up, so look again a moment later.
+      await new Promise((r) => setTimeout(r, 200))
+      if (!mountedRef.current || !document.hasFocus()) return
+      const taken = findDuplicate(res.keys, others)
+      if (taken) {
+        setError(t('hotkey.duplicate', { name: taken.name }))
+        return
+      }
+      onChange({ ...binding, keys: res.keys, label: res.label })
     } finally {
-      setCapturing(false)
+      capturingRef.current = false
+      if (mountedRef.current) setCapturing(false)
     }
   }
+  // A toggle chord of modifiers only (Ctrl+Win) fires when the keys are released, and only if no
+  // other key joined it (Win+Ctrl+Left switches desktops).
+  const onRelease = binding.mode === 'toggle' && isModifierOnly(binding.keys)
+  // Saved settings may already hold a clash (main then keeps only the first of the two hotkeys).
+  const clash = findDuplicate(binding.keys, others)
+  const note = capturing
+    ? { text: t('hotkey.escCancels'), error: false }
+    : error
+      ? { text: error, error: true }
+      : clash
+        ? { text: t('hotkey.duplicate', { name: clash.name }), error: true }
+        : onRelease
+          ? { text: t('hotkey.onRelease'), error: false }
+          : null
   return (
-    <div className="flex items-center gap-2">
-      <button
-        onClick={() => void capture()}
-        className={cn(
-          'app-no-drag min-w-[150px] rounded-lg px-3 py-1.5 text-sm font-medium ring-1 transition-colors',
-          capturing
-            ? 'bg-accent-50 text-accent-700 ring-accent-300 dark:bg-accent-500/15 dark:text-accent-100'
-            : 'bg-white text-neutral-800 ring-neutral-200 hover:bg-neutral-50 dark:bg-neutral-900 dark:text-neutral-100 dark:ring-neutral-700'
-        )}
-      >
-        {capturing ? t('hotkey.press') : binding.label}
-      </button>
-      <Segmented<HotkeyMode>
-        value={binding.mode}
-        onChange={(m) => onChange({ ...binding, mode: m })}
-        options={[
-          { value: 'hold', label: t('hotkey.hold') },
-          { value: 'toggle', label: t('hotkey.toggle') }
-        ]}
-      />
+    <div className="flex flex-col items-end gap-1">
+      <div className="flex items-center gap-2">
+        <button
+          onClick={() => void capture()}
+          title={capturing ? t('hotkey.escCancels') : undefined}
+          className={cn(
+            'app-no-drag min-w-[150px] rounded-lg px-3 py-1.5 text-sm font-medium ring-1 transition-colors',
+            capturing
+              ? 'bg-accent-50 text-accent-700 ring-accent-300 dark:bg-accent-500/15 dark:text-accent-100'
+              : note?.error
+                ? 'bg-white text-neutral-800 ring-red-300 hover:bg-neutral-50 dark:bg-neutral-900 dark:text-neutral-100 dark:ring-red-500/60'
+                : 'bg-white text-neutral-800 ring-neutral-200 hover:bg-neutral-50 dark:bg-neutral-900 dark:text-neutral-100 dark:ring-neutral-700'
+          )}
+        >
+          {capturing ? t('hotkey.press') : binding.label}
+        </button>
+        <Segmented<HotkeyMode>
+          value={binding.mode}
+          onChange={(m) => onChange({ ...binding, mode: m })}
+          options={[
+            { value: 'hold', label: t('hotkey.hold') },
+            { value: 'toggle', label: t('hotkey.toggle') }
+          ]}
+        />
+      </div>
+      {note && (
+        <p
+          className={cn(
+            'max-w-[22rem] text-right text-xs',
+            note.error ? 'text-red-600 dark:text-red-400' : 'text-neutral-500'
+          )}
+        >
+          {note.text}
+        </p>
+      )}
     </div>
   )
 }
@@ -209,14 +319,23 @@ function DictationSection(): ReactNode {
           <Toggle checked={settings.dictationEnabled} onChange={(v) => set({ dictationEnabled: v })} />
         </Row>
         <Row label={t('field.hotkeyDictate')}>
-          <HotkeyField binding={settings.dictateHotkey} onChange={(b) => set({ dictateHotkey: b })} />
+          <HotkeyField
+            binding={settings.dictateHotkey}
+            others={otherHotkeys(settings, 'dictateHotkey', t)}
+            onChange={(b) => set({ dictateHotkey: b })}
+          />
         </Row>
         <Row label={t('field.hotkeyPolish')}>
-          <HotkeyField binding={settings.polishHotkey} onChange={(b) => set({ polishHotkey: b })} />
+          <HotkeyField
+            binding={settings.polishHotkey}
+            others={otherHotkeys(settings, 'polishHotkey', t)}
+            onChange={(b) => set({ polishHotkey: b })}
+          />
         </Row>
         <Row label={t('field.hotkeyTranslate')}>
           <HotkeyField
             binding={settings.translateHotkey}
+            others={otherHotkeys(settings, 'translateHotkey', t)}
             onChange={(b) => set({ translateHotkey: b })}
           />
         </Row>
@@ -295,19 +414,36 @@ export function SettingsScreen(): ReactNode {
   const { settings, updateSettings, t } = useApp()
   const [version, setVersion] = useState('')
   useEffect(() => void window.api.app.getVersion().then(setVersion), [])
-  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([])
-  const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([])
+  // Audio devices with Windows' role entries ('default', 'communications'), kept up to date.
+  const [devices, setDevices] = useState<DeviceEntry[]>([])
+  const [devicesLoaded, setDevicesLoaded] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
 
   const [monitoring, setMonitoring] = useState(false)
   const [levels, setLevels] = useState({ mic: 0, system: 0 })
-  const [monitorInfo, setMonitorInfo] = useState<{ hasMic: boolean; hasSystem: boolean } | null>(
-    null
-  )
+  const [monitorInfo, setMonitorInfo] = useState<{
+    hasMic: boolean
+    hasSystem: boolean
+    micFallback: boolean
+  } | null>(null)
   const monitorRef = useRef<LevelMonitor | null>(null)
+  // Bumped by every stop (and on unmount): a check still starting when it changes is stopped at once.
+  const monitorSeq = useRef(0)
 
   useEffect(() => {
     let active = true
+    let reads = 0 // only the latest read is shown (device changes come in bursts)
+    const load = async (): Promise<void> => {
+      const read = ++reads
+      try {
+        const list = audioEntries(await navigator.mediaDevices.enumerateDevices())
+        if (!active || read !== reads) return
+        setDevices(list)
+        setDevicesLoaded(true)
+      } catch {
+        /* keep the last list */
+      }
+    }
     void (async () => {
       try {
         const s = await navigator.mediaDevices.getUserMedia({ audio: true })
@@ -315,18 +451,22 @@ export function SettingsScreen(): ReactNode {
       } catch {
         /* labels may be blank without permission */
       }
-      const devices = await navigator.mediaDevices.enumerateDevices()
-      if (!active) return
-      setInputs(devices.filter((d) => d.kind === 'audioinput'))
-      setOutputs(devices.filter((d) => d.kind === 'audiooutput'))
+      await load()
     })()
+    // Devices plugged in or out, and Windows moving a default to another device, while this is open.
+    const onChange = (): void => void load()
+    navigator.mediaDevices.addEventListener('devicechange', onChange)
     return () => {
       active = false
+      navigator.mediaDevices.removeEventListener('devicechange', onChange)
     }
   }, [])
 
   useEffect(() => {
-    return () => monitorRef.current?.stop()
+    return () => {
+      monitorSeq.current++
+      monitorRef.current?.stop()
+    }
   }, [])
 
   if (!settings) {
@@ -339,18 +479,45 @@ export function SettingsScreen(): ReactNode {
 
   const set = (patch: Partial<AppSettings>): void => void updateSettings(patch)
 
+  // Microphone choices: Windows' 'Default' and 'Communications' roles, named after the device each one
+  // points to now, then the devices themselves. A chosen device that is not connected stays shown.
+  const micDevices = realDevices(devices, 'audioinput')
+  const micValue = settings.micDeviceId ?? 'default'
+  const micDefaultName = roleName(devices, 'audioinput', 'default')
+  const micCommsName = roleName(devices, 'audioinput', 'communications')
+  const hasMicComms =
+    micValue === 'communications' ||
+    devices.some((d) => d.kind === 'audioinput' && d.deviceId === 'communications')
+  const micListed =
+    micValue === 'default' || micValue === 'communications' || micDevices.some((d) => d.deviceId === micValue)
+  // System audio is always the Windows default output (the recording follows it when it changes).
+  const systemName = roleName(devices, 'audiooutput', 'default')
+  const systemText = systemName
+    ? t('systemAudio.default', { name: systemName })
+    : t('systemAudio.defaultNoName')
+  // Calls may play on another output than the recorded one: the same text as the recording's banner.
+  const split = outputSplit(devices)
+  const splitMessage = split ? captureAlertMessage({ kind: 'outputSplit', split }) : null
+
   const toggleMonitor = async (): Promise<void> => {
     if (monitoring) {
+      monitorSeq.current++
       monitorRef.current?.stop()
       monitorRef.current = null
       setMonitoring(false)
       setLevels({ mic: 0, system: 0 })
       return
     }
+    const seq = ++monitorSeq.current
     setMonitoring(true)
+    setMonitorInfo(null)
     const mon = await startLevelMonitor(settings.micDeviceId, (l) => setLevels(l))
+    if (seq !== monitorSeq.current) {
+      mon.stop() // stopped (or left the screen) while the devices were opening
+      return
+    }
     monitorRef.current = mon
-    setMonitorInfo({ hasMic: mon.hasMic, hasSystem: mon.hasSystem })
+    setMonitorInfo({ hasMic: mon.hasMic, hasSystem: mon.hasSystem, micFallback: !!mon.micFallback })
   }
 
   return (
@@ -363,36 +530,49 @@ export function SettingsScreen(): ReactNode {
 
       <div className="flex-1 space-y-6 overflow-y-auto px-8 pb-10">
         <Section title={t('section.recording')}>
-          <Row label={t('field.mic')}>
+          <Row label={t('field.mic')} hint={t('mic.rolesHint')}>
             <select
               className={selectClass()}
-              value={settings.micDeviceId ?? 'default'}
+              value={micValue}
               onChange={(e) => set({ micDeviceId: e.target.value === 'default' ? null : e.target.value })}
             >
-              <option value="default">{t('opt.default')}</option>
-              {inputs.map((d) => (
+              <option value="default">
+                {micDefaultName ? t('opt.defaultDevice', { name: micDefaultName }) : t('opt.default')}
+              </option>
+              {hasMicComms && (
+                <option value="communications">
+                  {micCommsName ? t('opt.commsDevice', { name: micCommsName }) : t('opt.comms')}
+                </option>
+              )}
+              {micDevices.map((d) => (
                 <option key={d.deviceId} value={d.deviceId}>
                   {d.label || `${t('field.mic')} ${d.deviceId.slice(0, 6)}`}
                 </option>
               ))}
+              {!micListed && (
+                <option value={micValue}>{devicesLoaded ? t('opt.missingDevice') : '…'}</option>
+              )}
             </select>
           </Row>
-          <Row label={t('field.output')}>
-            <select
-              className={selectClass()}
-              value={settings.outputDeviceId ?? 'default'}
-              onChange={(e) =>
-                set({ outputDeviceId: e.target.value === 'default' ? null : e.target.value })
-              }
-            >
-              <option value="default">{t('opt.default')}</option>
-              {outputs.map((d) => (
-                <option key={d.deviceId} value={d.deviceId}>
-                  {d.label || `${t('field.outputShort')} ${d.deviceId.slice(0, 6)}`}
-                </option>
-              ))}
-            </select>
-          </Row>
+          <div className="px-5 py-3.5">
+            <div className="flex items-baseline justify-between gap-4">
+              <div className="shrink-0 text-sm font-medium text-neutral-800 dark:text-neutral-100">
+                {t('field.systemAudio')}
+              </div>
+              <div
+                className="min-w-0 truncate text-sm text-neutral-600 dark:text-neutral-300"
+                title={systemText}
+              >
+                {systemText}
+              </div>
+            </div>
+            <div className="mt-0.5 text-xs text-neutral-500">{t('systemAudio.hint')}</div>
+            {splitMessage && (
+              <div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
+                {t(splitMessage.key, splitMessage.vars)}
+              </div>
+            )}
+          </div>
           <Row label={t('field.keepMix')}>
             <Toggle checked={settings.keepMixed} onChange={(v) => set({ keepMixed: v })} />
           </Row>
@@ -430,6 +610,11 @@ export function SettingsScreen(): ReactNode {
                   {!monitorInfo.hasSystem && t('level.systemUnavailable')}
                 </p>
               )}
+              {monitorInfo?.hasMic && monitorInfo.micFallback && (
+                <p className="pt-1 text-xs text-amber-600 dark:text-amber-400">
+                  {t('level.micFallback')}
+                </p>
+              )}
             </div>
           )}
         </Section>
@@ -441,7 +626,11 @@ export function SettingsScreen(): ReactNode {
             <Toggle checked={settings.ttsEnabled} onChange={(v) => set({ ttsEnabled: v })} />
           </Row>
           <Row label={t('field.ttsHotkey')}>
-            <HotkeyField binding={settings.ttsHotkey} onChange={(b) => set({ ttsHotkey: b })} />
+            <HotkeyField
+              binding={settings.ttsHotkey}
+              others={otherHotkeys(settings, 'ttsHotkey', t)}
+              onChange={(b) => set({ ttsHotkey: b })}
+            />
           </Row>
           <Row label={t('field.ttsLang')}>
             <select

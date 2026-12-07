@@ -3,8 +3,13 @@ import { IPC } from '@shared/ipc'
 import { listMeetings, getMeeting, setProcessed } from './meetings'
 import { getSettings } from './settings'
 import { broadcast } from './broadcast'
+import { log } from './logger'
+import { RepeatFilter } from './repeat-filter'
 
 let server: Server | null = null
+// Failed requests (500) written to main.log: the same failure at most once per 10 s, backing off
+// while it repeats, and at most 30 lines per 10 s overall.
+const failures = new RepeatFilter(10_000, 30)
 
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
@@ -81,14 +86,30 @@ export function startLocalApi(): void {
 
         send(404, { error: 'not found' })
       } catch (e) {
-        send(500, { error: e instanceof Error ? e.message : String(e) })
+        const message = e instanceof Error ? e.message : String(e)
+        // The path comes from the client: clip it. A bot retrying, or polling while the records
+        // folder is unreachable, fails the same way every time: let repeats through only rarely.
+        const rawPath = req.url?.split('?')[0] ?? ''
+        const path = rawPath.length > 120 ? `${rawPath.slice(0, 119)}…` : rawPath
+        const text = `${req.method} ${path} failed: ${message.slice(0, 300)}`
+        const pass = failures.check(text)
+        if (pass) {
+          const notes = [
+            pass.repeats ? `repeated ${pass.repeats} more times` : '',
+            pass.rateDropped ? `${pass.rateDropped} other failures not logged` : ''
+          ].filter(Boolean)
+          log('warn', `local-api: ${text}${notes.length ? ` [${notes.join('; ')}]` : ''}`)
+        }
+        send(500, { error: message })
       }
     })()
   })
 
-  server.on('error', (err) => console.error('[local-api]', err.message))
-  server.listen(settings.localApiPort, '127.0.0.1', () => {
-    console.log('[local-api] listening on 127.0.0.1:' + settings.localApiPort)
+  const port = settings.localApiPort
+  // e.g. EADDRINUSE: the port is taken, so external tools can't reach the app.
+  server.on('error', (err) => log('error', `local-api: server error on 127.0.0.1:${port}: ${err.message}`))
+  server.listen(port, '127.0.0.1', () => {
+    log('info', `local-api: listening on 127.0.0.1:${port}`)
   })
 }
 

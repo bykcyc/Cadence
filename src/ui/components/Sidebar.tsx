@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { AudioLines, Settings as SettingsIcon } from 'lucide-react'
 import { RecordButton } from './RecordButton'
+import { RecordingMeters } from './RecordingMeters'
 import { cn } from '../lib/cn'
 import { useApp } from '../state/app'
 import { DONATE_URL } from '@shared/links'
@@ -15,7 +16,10 @@ export function Sidebar({ view, onView }: { view: View; onView: (v: View) => voi
   const { t } = useApp()
   return (
     <aside className="flex w-60 shrink-0 flex-col gap-4 border-r border-neutral-200/70 bg-neutral-100/40 p-4 dark:border-neutral-800 dark:bg-neutral-900/40">
-      <RecordButton />
+      <div className="flex flex-col gap-2">
+        <RecordButton />
+        <RecordingMeters />
+      </div>
 
       <nav className="flex flex-col gap-1">
         {navItems.map((item) => (

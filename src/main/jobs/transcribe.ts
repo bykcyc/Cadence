@@ -2,22 +2,48 @@ import { join } from 'node:path'
 import { writeFile, rm, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { IPC } from '@shared/ipc'
-import type { ArtifactStatus, JobKind, Meeting, TranscriptFile, TranscriptSegment } from '@shared/types'
+import type {
+  ArtifactStatus,
+  JobKind,
+  Meeting,
+  TranscriptFile,
+  TranscriptPartial,
+  TranscriptSegment
+} from '@shared/types'
 import { getMeeting, writeMeeting, meetingFolder } from '../meetings'
 import { getSettings } from '../settings'
 import { toMono16kWav, mixToMono16kWav } from '../audio/ffmpeg'
-import { transcribeAudio, diarizeAudio, denoiseAudio, isShuttingDown } from '../ml-manager'
+import {
+  transcribeAudio,
+  diarizeAudio,
+  denoiseAudio,
+  isShuttingDown,
+  workerTail
+} from '../ml-manager'
 import {
   assignSpeaker,
+  formatRangesSec,
   groupTaggedWords,
   groupWords,
   normalizeDiarSegments,
+  normalizePartial,
+  partialFromAsr,
   segmentsToText,
   type Word
 } from '../transcript'
 import { broadcast } from '../broadcast'
 import { log } from '../logger'
 import { mt } from '../i18n'
+
+/** Format of asr-words.json. Version 2 records failed chunks (`partial`). Version 1 (written
+ *  before that) did not, so a gap in it can't be told from a complete result. */
+const WORDS_CACHE_VERSION = 2
+
+/** Error code (EBUSY, EPERM, ...) for a log line, or the message when there is none. */
+function errCode(e: unknown): string {
+  const code = (e as { code?: unknown } | null)?.code
+  return typeof code === 'string' ? code : e instanceof Error ? e.message : String(e)
+}
 
 /** Jobs queued or running, keyed by jobKey — a second click on the same job is a no-op. */
 const inFlight = new Set<string>()
@@ -163,10 +189,21 @@ async function transcribeNow(
     // and refreshes the cache for any later diarization.
     const wordsCache = join(folder, 'asr-words.json')
     let cachedWords: Word[] | null = null
+    // Gaps in the ASR result (chunks that failed). Kept in the cache too, so a diarized transcript
+    // built from a partial ASR result is marked partial as well.
+    let partial: TranscriptPartial | undefined
     if (diarize && existsSync(wordsCache)) {
       try {
-        const w = JSON.parse(await readFile(wordsCache, 'utf8')).words
-        if (Array.isArray(w) && w.length) cachedWords = w as Word[]
+        const cache = JSON.parse(await readFile(wordsCache, 'utf8'))
+        const w = cache?.words
+        if (cache?.v !== WORDS_CACHE_VERSION) {
+          // An older cache can't say whether chunks failed: reusing it could produce a transcript
+          // with unmarked gaps. Recognizing again costs one full pass; the new cache is reused after.
+          log('info', `transcription (${kind}) for ${meetingId}: the cached recognition is from an older version, recognizing again`)
+        } else if (Array.isArray(w) && w.length) {
+          cachedWords = w as Word[]
+          partial = normalizePartial(cache.partial)
+        }
       } catch {
         /* corrupt cache → just re-transcribe below */
       }
@@ -212,7 +249,42 @@ async function transcribeNow(
       progress(meetingId, kind, 'running', msg, 0)
       const r = await transcribeAudio(asrInput, (v) => progress(meetingId, kind, 'running', msg, v))
       words = r.words
-      await writeFile(wordsCache, JSON.stringify({ v: 1, words }), 'utf8').catch(() => {})
+      partial = partialFromAsr(r)
+      if (partial) {
+        // Counts and time ranges only; the worker output has the per-chunk error.
+        log(
+          'warn',
+          `transcription (${kind}) for ${meetingId} is partial: ${partial.failedChunks} of ` +
+            `${partial.totalChunks} chunks failed, at ${formatRangesSec(partial.failedRanges) || '?'} s; ` +
+            'recent worker output:',
+          workerTail('onnx', 10) || '(none)'
+        )
+      }
+      try {
+        await writeFile(
+          wordsCache,
+          JSON.stringify({ v: WORDS_CACHE_VERSION, words, ...(partial ? { partial } : {}) }),
+          'utf8'
+        )
+      } catch (e) {
+        // Not fatal (the cache only spares "By speakers" a second recognition), but an older cache
+        // left in place would be reused with the words and gaps of an earlier run.
+        log('warn', `transcription (${kind}) for ${meetingId}: could not write asr-words.json (${errCode(e)}), removing it`)
+        await rm(wordsCache, { force: true }).catch((e2) =>
+          log('warn', `transcription (${kind}) for ${meetingId}: could not remove asr-words.json either (${errCode(e2)})`)
+        )
+      }
+    }
+
+    // Nothing recognized and nothing failed: the audio is empty or silent (e.g. a dead mic and no
+    // meeting sound). Fail with that instead of saving an empty transcript as done. (A partial
+    // result with no words keeps its own notice. Dictation does not come through here.)
+    if (words.length === 0 && !partial) {
+      log(
+        'warn',
+        `transcription (${kind}) for ${meetingId}: no speech recognized (recording ${meeting.durationSec} s)`
+      )
+      throw new Error(mt('job.noSpeech'))
     }
 
     let segments: TranscriptSegment[]
@@ -255,6 +327,7 @@ async function transcribeNow(
       diarized: diarize,
       engine: diarize ? 'parakeet-v3 + pyannote (local)' : 'parakeet-v3 (local)',
       createdAt: new Date().toISOString(),
+      ...(partial ? { partial } : {}),
       segments,
       text: segmentsToText(segments, labels)
     }
@@ -267,7 +340,9 @@ async function transcribeNow(
       path: relPath,
       engine: file.engine,
       completedAt: new Date().toISOString(),
-      error: null
+      error: null,
+      // undefined drops a stale `partial: true` from an earlier run (JSON.stringify skips it)
+      partial: partial ? true : undefined
     })
     progress(meetingId, kind, 'done', mt('job.done'))
   } catch (e) {

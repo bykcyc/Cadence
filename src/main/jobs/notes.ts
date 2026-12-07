@@ -4,12 +4,13 @@ import { IPC } from '@shared/ipc'
 import type { JobKind, NotesProvider, TranscriptFile } from '@shared/types'
 import { getMeeting, writeMeeting, meetingFolder, readArtifact } from '../meetings'
 import { getSettings } from '../settings'
-import { segmentsToText } from '../transcript'
+import { normalizePartial, segmentsToText } from '../transcript'
 import { formatDateTime } from '@shared/datetime'
 import { currentApiKey, currentModel } from '@shared/notes'
 import { broadcast } from '../broadcast'
 import { mt } from '../i18n'
 import { log } from '../logger'
+import { describeRequestError, httpErrorText, requestErrorText } from '../providers/llm-errors'
 
 const PROVIDER_ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
@@ -61,7 +62,12 @@ export async function runNotes(meetingId: string): Promise<void> {
     progress(meetingId, 'running', mt('notes.generating'))
 
     const file = (await readArtifact(meetingId, rel)) as TranscriptFile | null
-    if (!file) throw new Error(mt('notes.errReadTranscript'))
+    if (!file || !Array.isArray(file.segments)) throw new Error(mt('notes.errReadTranscript'))
+    // An empty transcript (every recognized part was silent): nothing to make notes from, and the
+    // model would only make them up.
+    if (file.segments.length === 0) throw new Error(mt('job.noSpeech'))
+    // Notes from a transcript with gaps are marked too: notes.md alone doesn't show it (API.md).
+    const fromPartial = normalizePartial(file.partial) !== undefined
     const transcriptText = segmentsToText(file.segments, meeting.speakers)
 
     const prompt = settings.notesPrompt
@@ -90,12 +96,10 @@ export async function runNotes(meetingId: string): Promise<void> {
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
-      // Raw provider response → log; user sees a clean message. 401/403 = key rejected.
+      // Raw provider response → log; user sees a clean message (401/403 key, 402 balance, 429, 5xx).
       log('warn', `${settings.notesProvider} API ${res.status}: ${detail.slice(0, 500)}`)
-      if (res.status === 401 || res.status === 403) {
-        throw new Error(mt('llm.errAuth', { provider: settings.notesProvider, status: res.status }))
-      }
-      throw new Error(`${settings.notesProvider} API ${res.status}: ${detail.slice(0, 200)}`)
+      const text = httpErrorText(settings.notesProvider, res.status, detail)
+      throw new Error(mt(text.key, text.vars).trim())
     }
     if (!res.body) throw new Error(mt('llm.errEmpty'))
 
@@ -150,7 +154,8 @@ export async function runNotes(meetingId: string): Promise<void> {
         path: 'notes.md',
         model: currentModel(settings),
         completedAt: new Date().toISOString(),
-        error: null
+        error: null,
+        ...(fromPartial ? { partial: true } : {})
       }
       await writeMeeting(updated)
     }
@@ -158,7 +163,13 @@ export async function runNotes(meetingId: string): Promise<void> {
     progress(meetingId, 'done', mt('job.done'), 1)
   } catch (e) {
     let message = e instanceof Error ? e.message : String(e)
-    if (e instanceof Error && (e.name === 'TimeoutError' || /abort|timeout/i.test(e.message))) {
+    const provider = getSettings().notesProvider
+    const failed = requestErrorText(provider, e) // no reply: timeout or network
+    if (failed) {
+      // The user sees the clean message; the cause (DNS, TLS, proxy, timeout) goes to main.log.
+      log('warn', `notes: ${provider} request failed: ${describeRequestError(e)}`)
+      message = mt(failed.key, failed.vars)
+    } else if (e instanceof Error && /abort|timeout/i.test(e.message)) {
       message = mt('llm.errTimeout')
     }
     const m = await getMeeting(meetingId)

@@ -1,16 +1,31 @@
-import { createWriteStream, type WriteStream } from 'node:fs'
+import { createWriteStream, openSync, fstatSync, writeSync, closeSync, type WriteStream } from 'node:fs'
 import { open } from 'node:fs/promises'
+import { basename } from 'node:path'
+import { log } from '../logger'
+import { WAV_HEADER_BYTES, blockAlignOf, buildWavHeader, wavSizeFields, type PcmFormat } from './audio-files'
+
+/** How long closing the file may take before the track counts as failed (a stuck network drive). */
+const CLOSE_TIMEOUT_MS = 30_000
 
 /**
  * Streaming 16-bit PCM WAV writer.
  * Writes a 44-byte header with placeholder sizes, appends PCM as it arrives,
  * then patches the two size fields on finalize. Crash-safe enough that a partial
- * file can still be repaired later from its data length.
+ * file can still be repaired later from its data length (see jobs/recover.ts).
  */
 export class WavWriter {
   private stream: WriteStream | null = null
   private dataBytes = 0
   private finalized = false
+  private closing: Promise<void> | null = null
+  /** First failure of this track (a write error such as a full disk, or a failed close). */
+  private error: Error | null = null
+  /** That failure came while the track was still being written, not at its close. */
+  private failedWhileWriting = false
+  private overflowLogged = false
+  /** Told once, at the first failure while the track is still being written (not at its close): the
+   *  recorder tells the user that the track saves nothing more. */
+  onFail: ((error: Error) => void) | null = null
 
   constructor(
     public readonly filePath: string,
@@ -19,33 +34,39 @@ export class WavWriter {
     private readonly bitDepth = 16
   ) {}
 
-  private buildHeader(dataLength: number): Buffer {
-    const blockAlign = (this.channels * this.bitDepth) / 8
-    const byteRate = this.sampleRate * blockAlign
-    const header = Buffer.alloc(44)
-    header.write('RIFF', 0, 'ascii')
-    header.writeUInt32LE(36 + dataLength, 4)
-    header.write('WAVE', 8, 'ascii')
-    header.write('fmt ', 12, 'ascii')
-    header.writeUInt32LE(16, 16) // PCM fmt chunk size
-    header.writeUInt16LE(1, 20) // audio format = PCM
-    header.writeUInt16LE(this.channels, 22)
-    header.writeUInt32LE(this.sampleRate, 24)
-    header.writeUInt32LE(byteRate, 28)
-    header.writeUInt16LE(blockAlign, 32)
-    header.writeUInt16LE(this.bitDepth, 34)
-    header.write('data', 36, 'ascii')
-    header.writeUInt32LE(dataLength, 40)
-    return header
+  private get format(): PcmFormat {
+    return { sampleRate: this.sampleRate, channels: this.channels, bitsPerSample: this.bitDepth }
   }
 
   start(): void {
-    this.stream = createWriteStream(this.filePath)
-    this.stream.write(this.buildHeader(0))
+    const stream = createWriteStream(this.filePath)
+    // Without a listener a write error (disk full, drive gone) is an uncaught exception, and the
+    // recording would carry on as if the track were fine.
+    stream.on('error', (e) => this.fail(e))
+    this.stream = stream
+    stream.write(buildWavHeader(this.format, 0))
+  }
+
+  /** Marks the track as failed, once, with a line in main.log. Later chunks are dropped. */
+  private fail(e: unknown): void {
+    if (this.error) return
+    this.error = e instanceof Error ? e : new Error(String(e))
+    log(
+      'error',
+      `recorder: writing ${basename(this.filePath)} failed after ${this.durationSec.toFixed(1)} s of audio, the track stops there:`,
+      this.error.message
+    )
+    if (this.finalized) return // a failed close: the finalize logs and handles it
+    this.failedWhileWriting = true
+    try {
+      this.onFail?.(this.error)
+    } catch {
+      // a listener's problem must not turn a logged write error into an uncaught one
+    }
   }
 
   write(chunk: Buffer): void {
-    if (!this.stream || this.finalized) return
+    if (!this.stream || this.finalized || this.error) return
     this.dataBytes += chunk.length
     this.stream.write(chunk)
   }
@@ -54,29 +75,106 @@ export class WavWriter {
     return this.dataBytes
   }
 
-  /** Duration in seconds from bytes written. */
-  get durationSec(): number {
-    const blockAlign = (this.channels * this.bitDepth) / 8
-    return this.dataBytes / (this.sampleRate * blockAlign)
+  /** True when this track's file could not be written or closed cleanly. */
+  get failed(): boolean {
+    return this.error !== null
   }
 
-  async finalize(): Promise<void> {
-    if (this.finalized) return
+  /** The failure that stopped this track while it was still being written (a full disk, a drive
+   *  that went away), or null: its file ends there (at durationSec, once finalized). A failure only
+   *  at the close is not one: the track was written to the end. */
+  get writeError(): Error | null {
+    return this.failedWhileWriting ? this.error : null
+  }
+
+  /** Duration in seconds from bytes written (after finalize: from what is on disk). */
+  get durationSec(): number {
+    return this.dataBytes / (this.sampleRate * blockAlignOf(this.format))
+  }
+
+  /**
+   * Closes the file and writes the real sizes into its header. Never rejects: a failure is logged
+   * and marks the track as failed (its WAV keeps what reached the disk, and the startup repair can
+   * fix its header). Every call waits for the same close.
+   */
+  finalize(): Promise<void> {
+    this.closing ??= this.close()
+    return this.closing
+  }
+
+  private async close(): Promise<void> {
     this.finalized = true
     const stream = this.stream
     if (!stream) return
-    await new Promise<void>((resolve) => stream.end(() => resolve()))
-    // Patch RIFF chunk size (offset 4) and data chunk size (offset 40).
-    const fh = await open(this.filePath, 'r+')
-    try {
-      const riffSize = Buffer.alloc(4)
-      riffSize.writeUInt32LE(36 + this.dataBytes, 0)
-      await fh.write(riffSize, 0, 4, 4)
-      const dataSize = Buffer.alloc(4)
-      dataSize.writeUInt32LE(this.dataBytes, 0)
-      await fh.write(dataSize, 0, 4, 40)
-    } finally {
-      await fh.close()
+    const ended = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), CLOSE_TIMEOUT_MS)
+      // Also called (with an error) when the stream has failed: it never waits forever on that.
+      stream.end(() => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+    })
+    if (!ended) {
+      this.fail(new Error(`closing the file took over ${CLOSE_TIMEOUT_MS / 1000} s`))
+      return
     }
+    try {
+      const fh = await open(this.filePath, 'r+')
+      try {
+        // The real length on disk: a failed stream wrote less than it was given.
+        const size = (await fh.stat()).size
+        const align = blockAlignOf(this.format)
+        const onDisk = Math.max(0, size - WAV_HEADER_BYTES)
+        this.dataBytes = onDisk - (onDisk % align)
+        const { riffSize, dataSize, overflow } = wavSizeFields(this.dataBytes)
+        if (overflow) this.logOverflow()
+        const riff = Buffer.alloc(4)
+        riff.writeUInt32LE(riffSize, 0)
+        await fh.write(riff, 0, 4, 4)
+        const data = Buffer.alloc(4)
+        data.writeUInt32LE(dataSize, 0)
+        await fh.write(data, 0, 4, 40)
+      } finally {
+        await fh.close()
+      }
+    } catch (e) {
+      this.fail(e)
+    }
+  }
+
+  /**
+   * Writes the sizes of what has reached the disk so far into the header, synchronously, without
+   * closing anything: for Windows ending the session, when the process may be killed before any
+   * asynchronous write completes. Best-effort; the startup repair recomputes the sizes anyway.
+   */
+  patchHeaderSync(): void {
+    if (this.finalized || !this.stream) return
+    try {
+      const fd = openSync(this.filePath, 'r+')
+      try {
+        const align = blockAlignOf(this.format)
+        const onDisk = Math.max(0, fstatSync(fd).size - WAV_HEADER_BYTES)
+        const { riffSize, dataSize, overflow } = wavSizeFields(onDisk - (onDisk % align))
+        if (overflow) this.logOverflow()
+        const b = Buffer.alloc(8)
+        b.writeUInt32LE(riffSize, 0)
+        b.writeUInt32LE(dataSize, 4)
+        writeSync(fd, b, 0, 4, 4)
+        writeSync(fd, b, 4, 4, 40)
+      } finally {
+        closeSync(fd)
+      }
+    } catch (e) {
+      log('warn', `recorder: could not update the header of ${basename(this.filePath)}:`, e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  private logOverflow(): void {
+    if (this.overflowLogged) return
+    this.overflowLogged = true
+    log(
+      'warn',
+      `recorder: ${basename(this.filePath)} holds ${(this.dataBytes / 2 ** 30).toFixed(2)} GiB of audio, more than a WAV header can describe: its sizes are written as 0xFFFFFFFF (read to the end of the file)`
+    )
   }
 }

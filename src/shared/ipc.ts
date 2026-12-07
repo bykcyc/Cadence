@@ -43,9 +43,11 @@ export const IPC = {
   dictationGetState: 'dictation:getState',
   dictationCaptureStart: 'dictation:capture-start', // main -> recorder renderer
   dictationCaptureStop: 'dictation:capture-stop', // main -> recorder renderer
+  dictationCaptureCut: 'dictation:capture-cut', // main -> recorder renderer (end a segment, keep recording)
   dictationAudio: 'dictation:audio', // recorder renderer -> main (16k mono wav)
   dictationLevel: 'dictation:level', // recorder renderer -> main -> overlay (live mic RMS 0..1)
   dictationCaptureError: 'dictation:capture-error', // recorder renderer -> main
+  dictationCaptureFallback: 'dictation:capture-fallback', // recorder renderer -> main (default mic recorded instead)
   hotkeyCaptureBegin: 'hotkey:captureBegin', // UI -> main, resolves with captured binding
   hotkeyCaptureCancel: 'hotkey:captureCancel',
   dictationHistoryGet: 'dictation:historyGet',
@@ -63,11 +65,8 @@ export const IPC = {
   recorderChunk: 'recorder:chunk',
   recorderEvent: 'recorder:event',
   levelEvent: 'recording:level', // main -> renderer (push live levels)
-
-  // system-audio loopback toggle — channel names defined by electron-audio-loopback.
-  // Must match the package's config (see node_modules/electron-audio-loopback/dist/config.js).
-  loopbackEnable: 'enable-loopback-audio',
-  loopbackDisable: 'disable-loopback-audio'
+  captureAlertsGet: 'recording:alertsGet', // -> CaptureAlert[] (dead or silent tracks, failed start)
+  captureAlertsEvent: 'recording:alerts' // main -> renderer (push CaptureAlert[] on every change)
 } as const
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC]

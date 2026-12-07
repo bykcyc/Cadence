@@ -52,7 +52,10 @@ export function registerIpc(): void {
     IPC.hotkeyCaptureBegin,
     () =>
       new Promise<{ keys: number[]; label: string } | null>((resolve) => {
+        // A capture started from another hotkey field ends the previous one (it gets null).
+        const previous = captureResolve
         captureResolve = resolve
+        previous?.(null)
         beginCapture((b) => {
           endCapture()
           const r = captureResolve

@@ -2,6 +2,12 @@ import { contextBridge, ipcRenderer } from 'electron'
 import { IPC } from '@shared/ipc'
 import type {
   AppSettings,
+  CaptureAlert,
+  DictationAudioMeta,
+  DictationCaptureCommand,
+  DictationCaptureFailure,
+  DictationCaptureFallback,
+  DictationCaptureStart,
   DictationHistoryItem,
   DictationState,
   JobProgress,
@@ -87,6 +93,13 @@ const api = {
     ipcRenderer.on(IPC.levelEvent, listener)
     return () => ipcRenderer.removeListener(IPC.levelEvent, listener)
   },
+  // Capture problems shown as banners: dead or silent tracks during a recording, a failed start.
+  getCaptureAlerts: (): Promise<CaptureAlert[]> => ipcRenderer.invoke(IPC.captureAlertsGet),
+  onCaptureAlerts: (cb: (alerts: CaptureAlert[]) => void): (() => void) => {
+    const listener = (_e: unknown, alerts: CaptureAlert[]): void => cb(alerts)
+    ipcRenderer.on(IPC.captureAlertsEvent, listener)
+    return () => ipcRenderer.removeListener(IPC.captureAlertsEvent, listener)
+  },
   // Capture bridge — used only by the recorder module inside the renderer.
   recorder: {
     ready: (): void => ipcRenderer.send(IPC.recorderReady),
@@ -100,29 +113,35 @@ const api = {
       ipcRenderer.on(IPC.recorderStop, listener)
       return () => ipcRenderer.removeListener(IPC.recorderStop, listener)
     },
-    sendChunk: (track: RecorderTrack, buffer: ArrayBuffer): void =>
-      ipcRenderer.send(IPC.recorderChunk, track, buffer),
+    // meetingId: the recording the capture belongs to (main drops audio of an earlier capture).
+    sendChunk: (track: RecorderTrack, buffer: ArrayBuffer, meetingId: string): void =>
+      ipcRenderer.send(IPC.recorderChunk, track, buffer, meetingId),
     sendEvent: (event: RecorderEvent): void => ipcRenderer.send(IPC.recorderEvent, event)
   },
-  loopback: {
-    enable: (): Promise<void> => ipcRenderer.invoke(IPC.loopbackEnable),
-    disable: (): Promise<void> => ipcRenderer.invoke(IPC.loopbackDisable)
-  },
   dictation: {
-    // recorder-renderer side (capture)
-    onCaptureStart: (cb: (cfg: { micDeviceId: string | null }) => void): (() => void) => {
-      const listener = (_e: unknown, cfg: { micDeviceId: string | null }): void => cb(cfg)
+    // recorder-renderer side (capture). Every command and every WAV carries the session id.
+    onCaptureStart: (cb: (cfg: DictationCaptureStart) => void): (() => void) => {
+      const listener = (_e: unknown, cfg: DictationCaptureStart): void => cb(cfg)
       ipcRenderer.on(IPC.dictationCaptureStart, listener)
       return () => ipcRenderer.removeListener(IPC.dictationCaptureStart, listener)
     },
-    onCaptureStop: (cb: () => void): (() => void) => {
-      const listener = (): void => cb()
+    onCaptureCut: (cb: (cmd: DictationCaptureCommand) => void): (() => void) => {
+      const listener = (_e: unknown, cmd: DictationCaptureCommand): void => cb(cmd)
+      ipcRenderer.on(IPC.dictationCaptureCut, listener)
+      return () => ipcRenderer.removeListener(IPC.dictationCaptureCut, listener)
+    },
+    onCaptureStop: (cb: (cmd: DictationCaptureCommand) => void): (() => void) => {
+      const listener = (_e: unknown, cmd: DictationCaptureCommand): void => cb(cmd)
       ipcRenderer.on(IPC.dictationCaptureStop, listener)
       return () => ipcRenderer.removeListener(IPC.dictationCaptureStop, listener)
     },
-    sendAudio: (buffer: ArrayBuffer): void => ipcRenderer.send(IPC.dictationAudio, buffer),
+    sendAudio: (buffer: ArrayBuffer, meta: DictationAudioMeta): void =>
+      ipcRenderer.send(IPC.dictationAudio, buffer, meta),
     sendLevel: (level: number): void => ipcRenderer.send(IPC.dictationLevel, level),
-    sendError: (message: string): void => ipcRenderer.send(IPC.dictationCaptureError, message),
+    sendError: (failure: DictationCaptureFailure): void =>
+      ipcRenderer.send(IPC.dictationCaptureError, failure),
+    sendFallback: (fallback: DictationCaptureFallback): void =>
+      ipcRenderer.send(IPC.dictationCaptureFallback, fallback),
     // UI side (overlay + settings)
     getState: (): Promise<DictationState> => ipcRenderer.invoke(IPC.dictationGetState),
     onLevel: (cb: (level: number) => void): (() => void) => {

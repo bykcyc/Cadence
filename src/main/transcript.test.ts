@@ -3,7 +3,10 @@ import {
   groupWords,
   normalizeDiarSegments,
   groupTaggedWords,
-  segmentsToText
+  segmentsToText,
+  normalizePartial,
+  partialFromAsr,
+  formatRangesSec
 } from './transcript'
 
 describe('groupWords', () => {
@@ -103,5 +106,61 @@ describe('segmentsToText', () => {
   it('falls back to the raw speaker id when no label is set', () => {
     const txt = segmentsToText([{ speaker: 'spk_2', start: 0, end: 1, text: 'x' }], {})
     expect(txt).toBe('spk_2: x')
+  })
+})
+
+describe('partial transcripts', () => {
+  it('reads the worker fields when some chunks failed', () => {
+    expect(
+      partialFromAsr({
+        failed_chunks: 2,
+        total_chunks: 37,
+        failed_ranges: [
+          [240, 360],
+          [1200, 1320]
+        ]
+      })
+    ).toEqual({
+      failedChunks: 2,
+      totalChunks: 37,
+      failedRanges: [
+        [240, 360],
+        [1200, 1320]
+      ]
+    })
+  })
+
+  it('is undefined for a complete result (no fields) or zero failures', () => {
+    expect(partialFromAsr({})).toBeUndefined()
+    expect(partialFromAsr({ failed_chunks: 0, total_chunks: 5, failed_ranges: [] })).toBeUndefined()
+  })
+
+  it('rejects malformed input and drops bad ranges', () => {
+    expect(normalizePartial(null)).toBeUndefined()
+    expect(normalizePartial('x')).toBeUndefined()
+    expect(normalizePartial({ failedChunks: '2', totalChunks: 3 })).toBeUndefined()
+    expect(normalizePartial({ failedChunks: NaN, totalChunks: 3 })).toBeUndefined()
+    expect(
+      normalizePartial({
+        failedChunks: 1,
+        totalChunks: 3,
+        failedRanges: [[0, 120], [5], 'x', [300, 200], [Infinity, 1]]
+      })
+    ).toEqual({ failedChunks: 1, totalChunks: 3, failedRanges: [[0, 120]] })
+    // ranges missing entirely: still partial, just without positions
+    expect(normalizePartial({ failedChunks: 1, totalChunks: 2 })).toEqual({
+      failedChunks: 1,
+      totalChunks: 2,
+      failedRanges: []
+    })
+  })
+
+  it('formats ranges in seconds for the log', () => {
+    expect(
+      formatRangesSec([
+        [240, 360],
+        [1200, 1320.5]
+      ])
+    ).toBe('240-360, 1200-1320.5')
   })
 })

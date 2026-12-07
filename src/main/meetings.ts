@@ -81,8 +81,7 @@ async function detectAudio(folder: string): Promise<Meeting['audio']> {
 }
 
 /** Load meeting.json for a folder, or synthesize a record from what's on disk. */
-async function readMeeting(id: string): Promise<Meeting | null> {
-  const folder = meetingFolder(id)
+async function readMeeting(id: string, folder = meetingFolder(id)): Promise<Meeting | null> {
   let info: import('node:fs').Stats
   try {
     info = await stat(folder)
@@ -107,8 +106,10 @@ async function readMeeting(id: string): Promise<Meeting | null> {
   }
 }
 
-export async function getMeeting(id: string): Promise<Meeting | null> {
-  return readMeeting(id)
+/** `folder`: where the meeting is, when that need not be in the records folder of now (a recording
+ *  keeps its folder when the records folder is changed while it runs). */
+export async function getMeeting(id: string, folder?: string): Promise<Meeting | null> {
+  return readMeeting(id, folder)
 }
 
 export async function listMeetings(): Promise<Meeting[]> {
@@ -130,9 +131,8 @@ export async function listMeetings(): Promise<Meeting[]> {
 
 let tmpSeq = 0
 
-/** Atomic write of meeting.json (temp file + rename). */
-export async function writeMeeting(meeting: Meeting): Promise<Meeting> {
-  const folder = meetingFolder(meeting.id)
+/** Atomic write of meeting.json (temp file + rename). `folder`: as for getMeeting. */
+export async function writeMeeting(meeting: Meeting, folder = meetingFolder(meeting.id)): Promise<Meeting> {
   await mkdir(folder, { recursive: true })
   const target = join(folder, 'meeting.json')
   // Unique per write: two overlapping writes must not share (and clobber/rename) one temp file.

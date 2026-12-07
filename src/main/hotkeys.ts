@@ -1,22 +1,38 @@
+import { powerMonitor } from 'electron'
 import { uIOhook, UiohookKey } from 'uiohook-napi'
 import type { HotkeyBinding, HotkeyMode } from '@shared/types'
-import { isActive } from './hotkey-match'
+import { ChordResolver, type HotkeyAction } from './hotkey-match'
 import { log } from './logger'
 
 // `kind` is a generic action id: dictation kinds ('plain'|'polish'|'translate') or 'tts'.
 interface Handlers {
-  onActivate: (kind: string, mode: HotkeyMode) => void
+  /** `tentative`: a hold-mode chord of modifiers only (Ctrl+Win); onCancel may still follow. */
+  onActivate: (kind: string, mode: HotkeyMode, tentative: boolean) => void
   onDeactivate: (kind: string, mode: HotkeyMode) => void
+  /** Another key joined a tentative chord: it was a system shortcut, undo what onActivate started. */
+  onCancel: (kind: string, mode: HotkeyMode) => void
+  /** A longer chord completed right after `from` fired: the press belongs to `to`. */
+  onSupersede: (from: string, fromMode: HotkeyMode, to: string, mode: HotkeyMode) => void
 }
 
-let handlers: Handlers = { onActivate: () => {}, onDeactivate: () => {} }
-let bindings: { kind: string; binding: HotkeyBinding }[] = []
+const noop = (): void => {}
+let handlers: Handlers = {
+  onActivate: noop,
+  onDeactivate: noop,
+  onCancel: noop,
+  onSupersede: noop
+}
 let started = false
+let labels = new Map<string, string>()
 
-const pressed = new Set<number>()
-const activeKinds = new Set<string>()
+// Matching lives in the pure ChordResolver (hotkey-match.ts, unit-tested). A longer chord may take
+// a press over within 500 ms of a shorter one (Ctrl+Space, then Alt = Ctrl+Alt+Space); a hold-mode
+// chord of modifiers only is cancelled by a non-modifier key at any time while it is held
+// (Win+Ctrl+Left), or by another modifier within 1 s; a key silent for 10 s outside the running
+// chord is taken as released (its key-up was missed).
+const resolver = new ChordResolver({ supersedeWindowMs: 500, taintWindowMs: 1000, staleKeyMs: 10_000 })
 
-let captureCb: ((b: { keys: number[]; label: string }) => void) | null = null
+let captureCb: ((b: { keys: number[]; label: string } | null) => void) | null = null
 let captureCurrent: number[] = []
 let captureMax: number[] = []
 
@@ -60,54 +76,49 @@ export function labelForKeys(keys: number[]): string {
 }
 
 // ---- matching ----
-// Right-hand modifiers map to their left equivalents so AltGr / right-Ctrl (common on Windows,
-// where Ctrl+Alt is often reported as Ctrl + *right* Alt) still match a binding stored with the
-// left keycode — the cause of Ctrl+Alt+R / Ctrl+Alt+Space never firing.
-const RIGHT_TO_LEFT: Record<number, number> = {
-  [UiohookKey.CtrlRight]: UiohookKey.Ctrl,
-  [UiohookKey.AltRight]: UiohookKey.Alt,
-  [UiohookKey.ShiftRight]: UiohookKey.Shift,
-  [UiohookKey.MetaRight]: UiohookKey.Meta
-}
+// Right-hand modifiers count as their left twins (AltGr / right Ctrl: Windows often reports
+// Ctrl+Alt as Ctrl + right Alt), see RIGHT_TO_LEFT in @shared/hotkey-chords.
 
-function recompute(): void {
-  const toClear: number[] = []
-  for (const { kind, binding } of bindings) {
-    const was = activeKinds.has(kind)
-    // Activate only on an EXACT chord, but once active stay active while the chord keys are held —
-    // so pressing unrelated keys can't toggle it. (With the old exact-only check, a missed global
-    // key-up left a modifier "stuck", and then every other keystroke toggled the match → a storm
-    // of start/stop dictation cycles.)
-    const matched = isActive(was, pressed, binding.keys, RIGHT_TO_LEFT)
-    if (matched && !was) {
-      activeKinds.add(kind)
-      log('info', 'hotkey activate:', kind, `(${labelForKeys(binding.keys)})`)
-      handlers.onActivate(kind, binding.mode)
-    } else if (!matched && was) {
-      activeKinds.delete(kind)
-      // Self-heal a stuck hotkey: a chord key was released, so force-drop the whole chord from
-      // `pressed`. If the partner key's key-up was missed (the usual cause of a stuck dictation),
-      // this clears it so the next press starts clean instead of finding the key "already down".
-      toClear.push(...binding.keys)
-      handlers.onDeactivate(kind, binding.mode)
+function dispatch(actions: HotkeyAction[]): void {
+  for (const a of actions) {
+    try {
+      if (a.type === 'activate') {
+        log('info', 'hotkey activate:', a.kind, `(${labels.get(a.kind) ?? '?'})`)
+        handlers.onActivate(a.kind, a.mode, a.tentative)
+      } else if (a.type === 'deactivate') {
+        handlers.onDeactivate(a.kind, a.mode)
+      } else if (a.type === 'cancel') {
+        log('info', 'hotkey cancel:', a.kind, `(${labels.get(a.kind) ?? '?'}): another key joined, a different shortcut`)
+        handlers.onCancel(a.kind, a.mode)
+      } else {
+        log('info', `hotkey supersede: ${a.from} -> ${a.to} (${labels.get(a.to) ?? '?'}): the longer chord wins`)
+        handlers.onSupersede(a.from, a.fromMode, a.to, a.mode)
+      }
+    } catch (e) {
+      log('error', 'hotkey handler failed:', e instanceof Error ? (e.stack ?? e.message) : String(e))
     }
   }
-  for (const code of toClear) {
-    pressed.delete(code)
-    for (const r in RIGHT_TO_LEFT) if (RIGHT_TO_LEFT[r] === code) pressed.delete(Number(r))
-  }
+}
+
+function cancelCapture(): void {
+  const cb = captureCb
+  endCapture()
+  cb?.(null)
 }
 
 function onKeydown(e: { keycode: number }): void {
   if (captureCb) {
+    // Esc cancels the capture (it is never recorded as a hotkey), even when the window is not
+    // focused: the capture is global.
+    if (e.keycode === UiohookKey.Escape) {
+      cancelCapture()
+      return
+    }
     if (!captureCurrent.includes(e.keycode)) captureCurrent.push(e.keycode)
     if (captureCurrent.length > captureMax.length) captureMax = [...captureCurrent]
     return
   }
-  if (!pressed.has(e.keycode)) {
-    pressed.add(e.keycode)
-    recompute()
-  }
+  dispatch(resolver.keydown(e.keycode, Date.now()))
 }
 
 function onKeyup(e: { keycode: number }): void {
@@ -121,25 +132,43 @@ function onKeyup(e: { keycode: number }): void {
     }
     return
   }
-  if (pressed.has(e.keycode)) {
-    pressed.delete(e.keycode)
-    recompute()
-  }
+  dispatch(resolver.keyup(e.keycode))
 }
+
+/** Key-ups typed on the lock screen or during sleep never reach the hook: forget all held keys
+ *  then, or Win and L from Win+L stay "held" and no chord matches until they are pressed again. */
+function clearKeyState(why: string): void {
+  if (resolver.heldKeys > 0) log('info', `hotkeys: forgot ${resolver.heldKeys} held key(s), ${why}`)
+  dispatch(resolver.reset())
+}
+
+let listening = false
 
 export function startHotkeys(h: Handlers): void {
   handlers = h
   if (started) return
-  uIOhook.on('keydown', onKeydown)
-  uIOhook.on('keyup', onKeyup)
+  if (!listening) {
+    // Once only: a stop + start must not register every listener twice.
+    listening = true
+    uIOhook.on('keydown', onKeydown)
+    uIOhook.on('keyup', onKeyup)
+    powerMonitor.on('lock-screen', () => clearKeyState('screen locked'))
+    powerMonitor.on('unlock-screen', () => clearKeyState('screen unlocked'))
+    powerMonitor.on('resume', () => clearKeyState('resumed from sleep'))
+  }
   uIOhook.start()
   started = true
 }
 
 export function setBindings(list: { kind: string; binding: HotkeyBinding }[]): void {
-  bindings = list
-  activeKinds.clear()
-  pressed.clear()
+  labels = new Map(list.map(({ kind, binding }) => [kind, labelForKeys(binding.keys)]))
+  const { dropped, actions } = resolver.setBindings(
+    list.map(({ kind, binding }) => ({ kind, keys: binding.keys, mode: binding.mode }))
+  )
+  for (const d of dropped) {
+    log('warn', `hotkeys: ${d.kind} (${labels.get(d.kind) ?? '?'}) uses the same keys as ${d.sameAs}, so it is ignored`)
+  }
+  dispatch(actions)
 }
 
 export function stopHotkeys(): void {
@@ -152,8 +181,12 @@ export function stopHotkeys(): void {
   started = false
 }
 
-/** Begin capturing a key combo for the settings UI. cb fires once when keys release. */
-export function beginCapture(cb: (b: { keys: number[]; label: string }) => void): void {
+/** Begin capturing a key combo for the settings UI. cb fires once: with the combo when the keys
+ *  are released, or with null when Esc cancels the capture. */
+export function beginCapture(cb: (b: { keys: number[]; label: string } | null) => void): void {
+  // The matcher does not see the keys of a capture: start it clean, so a key that goes up during the
+  // capture cannot stay "held" in it afterwards.
+  dispatch(resolver.reset())
   captureCb = cb
   captureCurrent = []
   captureMax = []

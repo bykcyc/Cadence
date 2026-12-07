@@ -12,4 +12,5 @@ uvicorn[standard]
 python-multipart
 soundfile
 # Read-aloud (TTS): online Edge neural voices. Invoked as `python -m edge_tts` from the venv.
-edge-tts==7.2.8
+# 7.2.x gets HTTP 403 since Oct 2026; keep in step with EDGE_TTS_VERSION in src/main/ml-manager.ts.
+edge-tts==7.4.2
