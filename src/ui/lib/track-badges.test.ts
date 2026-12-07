@@ -1,7 +1,15 @@
 import { describe, it, expect } from 'vitest'
-import { trackBadges } from './track-badges'
-import { messages } from '@shared/i18n'
+import { badgeTip, trackBadges } from './track-badges'
+import { messages, translate } from '@shared/i18n'
 import type { MeetingAudio } from '@shared/types'
+
+const ENOSPC = 'ENOSPC: no space left on device, write'
+
+/** English, as the app's t(). */
+const en = (key: string, vars?: Record<string, string | number>): string => translate('en', key, vars)
+
+/** A {placeholder} left in a text. */
+const PLACEHOLDER = /\{\w+\}/
 
 describe('trackBadges()', () => {
   it('shows nothing for older recordings and healthy tracks', () => {
@@ -81,6 +89,75 @@ describe('trackBadges()', () => {
     })
   })
 
+  it('ends a track where its device went away when the file stopped before the device came back', () => {
+    // The headset went away at 5:00, the disk filled up at 30:00, and the headset came back after
+    // that: silence from 5:00, and the file ends at 30:00.
+    const [mic] = trackBadges({
+      mic: { status: 'ok', device: 'Headset', endedAtSec: 1800, writeError: ENOSPC, gaps: [[300, 1800]] }
+    })
+    expect(mic).toEqual({
+      track: 'mic',
+      labelKey: 'track.micEnded',
+      labelVars: { time: '5:00' },
+      tipKey: 'track.endedWriteFailedTip',
+      tipVars: { time: '30:00' },
+      tone: 'note',
+      detail: `Headset: ${ENOSPC}`
+    })
+    // The tooltip tells both: the device went away (at the badge's time), and the file ends at 30:00;
+    // then the device and the error.
+    const tip = badgeTip(mic, en)
+    expect(tip).toContain('device went away')
+    expect(tip).toContain('could no longer be saved')
+    expect(tip).toContain('30:00')
+    expect(tip).toContain(`Headset: ${ENOSPC}`)
+    expect(tip).not.toMatch(PLACEHOLDER)
+    // the same with an earlier break that the device came back after, and for a fallback mic
+    expect(
+      trackBadges({
+        mic: {
+          status: 'fallback',
+          endedAtSec: 1800,
+          writeError: 'EIO',
+          gaps: [
+            [60, 120],
+            [300, 1800]
+          ]
+        }
+      })[0]
+    ).toMatchObject({ labelKey: 'track.micEnded', labelVars: { time: '5:00' }, tipKey: 'track.endedWriteFailedTip' })
+    // a break that a device came back after before the cut: the track has audio until the cut
+    expect(
+      trackBadges({ system: { status: 'ok', endedAtSec: 1800, writeError: 'EIO', gaps: [[300, 900]] } })[0]
+    ).toMatchObject({ labelKey: 'track.systemEnded', labelVars: { time: '30:00' }, tipKey: 'track.writeFailedTip' })
+    // no write failure: the device's end, as before
+    expect(trackBadges({ mic: { status: 'ok', endedAtSec: 61, gaps: [[1, 61]] } })[0]).toMatchObject({
+      labelVars: { time: '1:01' },
+      tipKey: 'track.endedTip'
+    })
+  })
+
+  it('shows a track that had no device before its file stopped as not recorded', () => {
+    // The mic did not open at the start and opened only after the disk filled up at 30:00.
+    const [mic, system] = trackBadges({
+      mic: { status: 'ok', device: 'Headset', endedAtSec: 1800, writeError: ENOSPC, gaps: [[0, 1800]] },
+      system: { status: 'fallback', endedAtSec: 90.5, writeError: 'EIO', gaps: [[0, 90.5]] }
+    })
+    expect(mic).toEqual({
+      track: 'mic',
+      labelKey: 'track.micMissing',
+      tipKey: 'track.noDeviceWriteFailedTip',
+      tipVars: { time: '30:00' },
+      tone: 'warn',
+      detail: `Headset: ${ENOSPC}`
+    })
+    const tip = badgeTip(mic, en)
+    expect(tip).toContain('30:00')
+    expect(tip).toContain(`Headset: ${ENOSPC}`)
+    expect(tip).not.toMatch(PLACEHOLDER)
+    expect(system).toMatchObject({ labelKey: 'track.systemMissing', tone: 'warn', tipVars: { time: '1:30' } })
+  })
+
   it('notes the breaks in a track that a device came back after', () => {
     const [mic, system] = trackBadges({
       mic: {
@@ -126,15 +203,23 @@ describe('trackBadges()', () => {
     expect(trackBadges(badGaps as unknown as MeetingAudio['tracks'])).toEqual([])
   })
 
-  it('uses keys that exist in the English dictionary', () => {
+  it('uses keys that exist in the English dictionary, with every placeholder filled in', () => {
     const all = trackBadges({ mic: { status: 'fallback' }, system: { status: 'failed' } })
       .concat(trackBadges({ mic: { status: 'silent' }, system: { status: 'empty' } }))
       .concat(trackBadges({ mic: { status: 'ok', endedAtSec: 1 }, system: { status: 'ok', endedAtSec: 2 } }))
       .concat(trackBadges({ mic: { status: 'ok', endedAtSec: 1, writeError: 'EIO' } }))
       .concat(trackBadges({ mic: { status: 'ok', gaps: [[1, 9]] }, system: { status: 'ok', gaps: [[2, 10]] } }))
+      .concat(
+        trackBadges({
+          mic: { status: 'ok', endedAtSec: 9, writeError: 'EIO', gaps: [[1, 9]] },
+          system: { status: 'ok', endedAtSec: 9, writeError: 'EIO', gaps: [[0, 9]] }
+        })
+      )
     for (const b of all) {
       expect(messages.en).toHaveProperty(b.labelKey)
       if (b.tipKey) expect(messages.en).toHaveProperty(b.tipKey)
+      expect(en(b.labelKey, b.labelVars)).not.toMatch(PLACEHOLDER)
+      expect(badgeTip(b, en)).not.toMatch(PLACEHOLDER)
     }
   })
 })

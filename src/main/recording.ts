@@ -1,14 +1,12 @@
 import { ipcMain } from 'electron'
-import { basename, join } from 'node:path'
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { mkdir, rm, readdir, statfs } from 'node:fs/promises'
+import { join } from 'node:path'
+import { mkdir, rm, statfs } from 'node:fs/promises'
 import { IPC } from '@shared/ipc'
 import { DEVICE_LIST_TIMEOUT_MS, DEVICE_OPEN_TIMEOUT_MS, FLAT_LEVEL } from '@shared/capture-alerts'
 import type {
   AppSettings,
   AudioFormat,
   CaptureAlert,
-  Meeting,
   MeetingAudio,
   OutputSplit,
   RecorderEvent,
@@ -31,6 +29,14 @@ import { mt } from './i18n'
 import { log } from './logger'
 import { TrackWatch, realAudioArrived, startVerdict, unusedStart } from './track-watch'
 import { trackHealth, type TrackStart } from './track-health'
+import {
+  clip,
+  finishedMeeting,
+  removeUnusedFolder,
+  withTrackHealth,
+  writeFailedOf,
+  writeTrackHealthSync
+} from './recording-files'
 import {
   getCaptureAlerts,
   initCaptureAlerts,
@@ -100,12 +106,6 @@ function waitForRendererReady(timeoutMs = 8000): Promise<void> {
 function errText(e: unknown, stack = false): string {
   if (e instanceof Error) return stack && e.stack ? e.stack : e.message
   return String(e)
-}
-
-/** Renderer-supplied text, bounded before it goes into the log. */
-function clip(v: unknown, max = 300): string {
-  const s = typeof v === 'string' ? v : String(v ?? '')
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s
 }
 
 /** "Name: message" of a capture error reported by the renderer, bounded for the log and meeting.json. */
@@ -636,12 +636,6 @@ function abortStart(s: ActiveSession, why: string, reason: string): void {
 function recordedTrackHealth(s: ActiveSession): MeetingAudio['tracks'] {
   try {
     const w = watchOf(s)
-    // A file that stopped being written while recording (a full disk, a drive gone) ends where it
-    // did: once closed, durationSec is what reached the disk.
-    const writeFailed = (writer: WavWriter): { atSec: number; error: string } | undefined => {
-      const e = writer.writeError
-      return e ? { atSec: writer.durationSec, error: clip(e.message || e.name) } : undefined
-    }
     const tracks = {
       mic: trackHealth({
         samples: s.micWriter.bytesWritten / 2, // 16-bit mono
@@ -649,7 +643,7 @@ function recordedTrackHealth(s: ActiveSession): MeetingAudio['tracks'] {
         start: w?.trackStart.mic ?? null,
         endedAtSec: w?.endedAtSec.mic,
         gaps: w?.gaps.mic,
-        writeFailed: writeFailed(s.micWriter)
+        writeFailed: writeFailedOf(s.micWriter)
       }),
       system: trackHealth({
         samples: s.systemWriter.bytesWritten / 2,
@@ -657,7 +651,7 @@ function recordedTrackHealth(s: ActiveSession): MeetingAudio['tracks'] {
         start: w?.trackStart.system ?? null,
         endedAtSec: w?.endedAtSec.system,
         gaps: w?.gaps.system,
-        writeFailed: writeFailed(s.systemWriter)
+        writeFailed: writeFailedOf(s.systemWriter)
       })
     }
     const text = (h: TrackHealth): string => {
@@ -706,37 +700,6 @@ function formatTimestampId(d: Date): string {
 
 function recorderWebContents(): Electron.WebContents | null {
   return getMainWindow()?.webContents ?? null
-}
-
-/** What a start creates before its capture runs: the two WAVs, meeting.json and its temp file. */
-function isStartFile(name: string): boolean {
-  return (
-    name === 'mic.wav' ||
-    name === 'system.wav' ||
-    name === 'meeting.json' ||
-    name.startsWith('meeting.json.tmp-')
-  )
-}
-
-/** Remove the folder of a start that never captured anything, so it doesn't show up as an empty
- *  0:00 meeting. Only when it holds nothing but what the start created. Best-effort: true once the
- *  folder is gone. */
-async function removeUnusedFolder(folder: string): Promise<boolean> {
-  let names: string[]
-  try {
-    names = await readdir(folder)
-  } catch (e) {
-    return (e as NodeJS.ErrnoException)?.code === 'ENOENT' // never created
-  }
-  if (!names.every(isStartFile)) return false
-  try {
-    // Retries: on Windows a WAV that was just closed can stay locked for a moment.
-    await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-    return true
-  } catch (e) {
-    log('warn', `recorder: could not remove the unused folder ${basename(folder)}:`, errText(e))
-    return false
-  }
 }
 
 /** Once both files of `s` are closed: removes its folder if the recording never started and captured
@@ -1055,20 +1018,17 @@ export async function saveRecordingForQuit(): Promise<void> {
   log('info', `recorder: ${s.meetingId} saved as WAV before quitting: ${sec} s`)
 }
 
-/** Writes the recording's length, and the track health when given, into its meeting.json, re-read
- *  first so that nothing else changes. In the session's own folder, also if the records folder was
- *  changed meanwhile. Returns the seconds written. */
+/** Writes the recording's length, and the track health when there is one, into its meeting.json,
+ *  re-read first so that nothing else changes. In the session's own folder, also if the records
+ *  folder was changed meanwhile. Returns the seconds written. */
 async function saveDuration(
   s: ActiveSession,
   durationSec: number,
-  tracks?: MeetingAudio['tracks']
+  tracks: MeetingAudio['tracks']
 ): Promise<number> {
   const meeting =
     (await getMeeting(s.meetingId, s.folder)) ?? defaultMeeting(s.meetingId, new Date(s.startedAtMs).toISOString())
-  meeting.durationSec = Math.round(durationSec)
-  // The startup repair keeps it, but cannot work it out from the files.
-  if (tracks) meeting.audio = { ...meeting.audio, tracks }
-  await writeMeeting(meeting, s.folder)
+  await writeMeeting(withTrackHealth(meeting, durationSec, tracks), s.folder)
   return meeting.durationSec
 }
 
@@ -1083,30 +1043,7 @@ export function patchRecordingOnSessionEnd(): void {
   if (!s || s.finalizing) return
   s.micWriter.patchHeaderSync()
   s.systemWriter.patchHeaderSync()
-  saveTrackHealthSync(s, recordedTrackHealth(s))
-}
-
-/** The track health into meeting.json at once, synchronously (no asynchronous write may complete
- *  before the process is killed): re-read first, only audio.tracks changes, through a temp file and
- *  a rename. Best-effort. */
-function saveTrackHealthSync(s: ActiveSession, tracks: MeetingAudio['tracks']): void {
-  if (!tracks) return
-  const file = join(s.folder, 'meeting.json')
-  const tmp = `${file}.tmp-${process.pid}-session-end`
-  try {
-    const meeting = JSON.parse(readFileSync(file, 'utf8')) as Meeting
-    if (!meeting?.audio || typeof meeting.audio !== 'object') return
-    meeting.audio = { ...meeting.audio, tracks }
-    writeFileSync(tmp, JSON.stringify(meeting, null, 2), 'utf8')
-    renameSync(tmp, file)
-  } catch (e) {
-    log('warn', `recorder: could not write the track health of ${s.meetingId}:`, errText(e))
-    try {
-      rmSync(tmp, { force: true })
-    } catch {
-      // a leftover temp file is harmless
-    }
-  }
+  writeTrackHealthSync(s.folder, recordedTrackHealth(s))
 }
 
 /** Both tracks of `s` to FLAC at the same time, each checked against the length of its WAV. True
@@ -1253,10 +1190,8 @@ async function finalizeSession(s: ActiveSession, reason: string): Promise<void> 
     //    a long recording): a rename or a "processed" mark made meanwhile must not be reverted.
     const meeting =
       (await getMeeting(s.meetingId, s.folder)) ?? defaultMeeting(s.meetingId, new Date(s.startedAtMs).toISOString())
-    meeting.durationSec = Math.round(durationSec)
-    meeting.audio = { mic: micFinal, system: systemFinal, mixed, format, sampleRate: s.sampleRate }
-    meeting.audio.tracks = tracks // track health for meeting.json (item 1.3, lane A)
-    await writeMeeting(meeting, s.folder)
+    const audio = { mic: micFinal, system: systemFinal, mixed, format, sampleRate: s.sampleRate }
+    await writeMeeting(finishedMeeting(meeting, durationSec, audio, tracks), s.folder)
     const wavs = [
       { track: 'mic' as const, file: micWav },
       { track: 'system' as const, file: sysWav }

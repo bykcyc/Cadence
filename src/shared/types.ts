@@ -37,11 +37,15 @@ export interface TrackHealth {
    *  writeError: the track's file could not be written past this point and ends there. */
   endedAtSec?: number
   /** The track's file could not be written further (a full disk, a drive that went away), so it ends
-   *  at endedAtSec: the error, e.g. "ENOSPC: no space left on device, write". */
+   *  at endedAtSec: the error, e.g. "ENOSPC: no space left on device, write". Left out when the device
+   *  had already gone for good before that: endedAtSec is then where the device went, and the file,
+   *  silence from there, ends where it could not be written further, before the end of the recording. */
   writeError?: string
   /** Stretches of silence inside the track, [start, end] in seconds: it had no device for longer than
    *  a quick switch (the device went away, or did not open at the start), and a device was recorded
-   *  again after each. Absent when there were none. */
+   *  again after each. With writeError, the last one may end at endedAtSec: the device came back only
+   *  after the file stopped, so the real audio of the track ends where that stretch starts (from 0:
+   *  the track holds no real audio). Absent when there were none. */
   gaps?: Array<[number, number]>
 }
 

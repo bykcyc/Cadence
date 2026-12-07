@@ -21,7 +21,8 @@ export interface TrackOutcome {
   start: TrackStart | null
   /** Where in the track (seconds) its device went away; absent when it lasted until Stop. */
   endedAtSec?: number
-  /** Stretches [start, end] (seconds) with no device, after which a device was recorded again. */
+  /** Stretches [start, end] (seconds) with no device, after which a device was recorded again. One
+   *  that a write cut came in ends at the length written then: the device came back only after it. */
   gaps?: ReadonlyArray<readonly [number, number]>
   /** The track's file could not be written past `atSec` seconds (a full disk, a drive that went
    *  away) and ends there; `error` says why. Absent when it was written until Stop. */
@@ -38,7 +39,9 @@ const isSec = (sec: unknown): sec is number => typeof sec === 'number' && Number
  *  'empty' (no samples), 'silent' (peak exactly 0), 'fallback' (audio from the default mic) and 'ok'.
  *  A device that went away before Stop adds endedAtSec, and so does a file that could not be written
  *  further (with writeError), whichever came first; breaks after which a device was recorded again
- *  add gaps (all to 0.1 s), whatever the status. */
+ *  add gaps (all to 0.1 s), whatever the status. Past a write cut the file holds nothing, so a break
+ *  that the cut came in ends there: the last gap then ends at endedAtSec, and the real audio of the
+ *  track ends where that gap starts. */
 export function trackHealth({ samples, peak, start, endedAtSec, gaps, writeFailed }: TrackOutcome): TrackHealth {
   const device = start?.device ? start.device : undefined
   const error = start?.error ? start.error : undefined

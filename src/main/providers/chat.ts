@@ -7,10 +7,13 @@ import {
   captionKey,
   describeRequestError,
   httpErrorText,
+  logSafeBody,
   providerLabel,
+  replyFailure,
   requestErrorText,
   type ErrorText
 } from './llm-errors'
+import { contentText } from './reply'
 
 const ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
@@ -77,13 +80,14 @@ export async function chatComplete(
   }
   if (!res.ok) {
     const detail = await res.text().catch(() => '')
-    // Keep the raw provider response in the log (it names the rejected key / exact reason), but
-    // show the user a clean, actionable message — a bare "deepseek API 401: {json}" in the overlay
-    // just reads as "something's broken". 402 = no balance, 429 = rate limit, 5xx = the provider.
-    log('warn', `${s.notesProvider} API ${res.status}: ${detail.slice(0, 500)}`)
+    // Keep the raw provider response in the log (it names the rejected key / exact reason; a
+    // moderation excerpt of the user's text is left out), but show the user a clean, actionable
+    // message — a bare "deepseek API 401: {json}" in the overlay just reads as "something's broken".
+    // 402 = no balance, 403 = a refusal (content filter, spending limit), 429 = rate limit, 5xx = the provider.
+    log('warn', `${s.notesProvider} API ${res.status}: ${logSafeBody(detail)}`)
     throw llmError(s.notesProvider, httpErrorText(s.notesProvider, res.status, detail))
   }
-  let data: { choices?: { message?: { content?: string } }[] }
+  let data: { choices?: { message?: { content?: unknown } }[] } | null
   try {
     data = (await res.json()) as typeof data
   } catch (e) {
@@ -94,7 +98,15 @@ export async function chatComplete(
     }
     throw requestFailure(s.notesProvider, e) // the connection dropped while reading the reply
   }
-  const content = data.choices?.[0]?.message?.content?.trim()
+  // A failure can also come inside a 200 reply (an error object, or a finish_reason such as
+  // content_filter). The text next to it is cut off: the raw transcript is used instead.
+  const failed = replyFailure(s.notesProvider, data)
+  if (failed) {
+    log('warn', `${s.notesProvider} reply failed: ${failed.detail}`)
+    throw llmError(s.notesProvider, failed.text)
+  }
+  // A string, or a list of chunks (Mistral's reasoning models put their thinking in front).
+  const content = contentText(data?.choices?.[0]?.message?.content).trim()
   if (!content) throw new Error(mt('llm.errEmpty'))
   return content
 }

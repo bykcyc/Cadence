@@ -9,6 +9,8 @@ export interface TrackBadge {
   labelVars?: Record<string, string | number>
   /** i18n key of the explanation in the tooltip, if any. */
   tipKey: string | null
+  /** Variables of the explanation, if any. */
+  tipVars?: Record<string, string | number>
   /** 'warn': the track is missing; 'note': a softer note (recorded from the default mic, or the
    *  device went away during the recording). */
   tone: 'warn' | 'note'
@@ -70,15 +72,34 @@ export function trackBadges(tracks: MeetingAudio['tracks'] | undefined): TrackBa
       endedAtSec >= 0
     ) {
       // Recorded until the device went away, silence after that; or until the file could not be
-      // written further (a full disk), nothing after that.
-      out.push({
-        track,
-        labelKey: track === 'mic' ? 'track.micEnded' : 'track.systemEnded',
-        labelVars: { time: formatDuration(endedAtSec) },
-        tipKey: str(writeError) ? 'track.writeFailedTip' : 'track.endedTip',
-        tone: 'note',
-        detail
-      })
+      // written further (a full disk), nothing after that. Both, when the file stopped while the
+      // device was gone and it came back only after that: the last break runs to the cut, and the
+      // real audio ends where that break starts.
+      const last = breaks[breaks.length - 1]
+      const goneAt =
+        str(writeError) && last && last[0] < endedAtSec && last[1] >= endedAtSec ? last[0] : null
+      if (goneAt === 0) {
+        // No device before the cut at all: the track holds only silence.
+        out.push({
+          track,
+          labelKey: track === 'mic' ? 'track.micMissing' : 'track.systemMissing',
+          tipKey: 'track.noDeviceWriteFailedTip',
+          tipVars: { time: formatDuration(endedAtSec) },
+          tone: 'warn',
+          detail
+        })
+      } else {
+        out.push({
+          track,
+          labelKey: track === 'mic' ? 'track.micEnded' : 'track.systemEnded',
+          labelVars: { time: formatDuration(goneAt ?? endedAtSec) },
+          tipKey:
+            goneAt !== null ? 'track.endedWriteFailedTip' : str(writeError) ? 'track.writeFailedTip' : 'track.endedTip',
+          ...(goneAt !== null ? { tipVars: { time: formatDuration(endedAtSec) } } : {}),
+          tone: 'note',
+          detail
+        })
+      }
     } else if ((status === 'ok' || status === 'fallback') && breaks.length > 0) {
       // Silence while the device was gone, recorded again after each break.
       out.push({
@@ -93,4 +114,9 @@ export function trackBadges(tracks: MeetingAudio['tracks'] | undefined): TrackBa
     }
   }
   return out
+}
+
+/** The tooltip of a badge: its explanation, with its variables filled in, then its detail. */
+export function badgeTip(b: TrackBadge, t: (key: string, vars?: Record<string, string | number>) => string): string {
+  return [b.tipKey ? t(b.tipKey, b.tipVars) : '', b.detail].filter(Boolean).join(' ')
 }

@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { AlertCircle } from 'lucide-react'
 import type { Meeting } from '@shared/types'
 import { useApp } from '../state/app'
-import { trackBadges } from '../lib/track-badges'
+import { badgeTip, trackBadges } from '../lib/track-badges'
 import { Badge } from './ui'
 
 /** Badges for tracks that were not recorded ('Microphone not recorded'), and a softer note for a
@@ -16,7 +16,7 @@ export function TrackBadges({ meeting }: { meeting: Meeting }): ReactNode {
   return (
     <>
       {badges.map((b) => {
-        const tip = [b.tipKey ? t(b.tipKey) : '', b.detail].filter(Boolean).join(' ')
+        const tip = badgeTip(b, t)
         return (
           <span key={b.track} title={tip || undefined} className="inline-flex">
             <Badge tone={b.tone === 'warn' ? 'amber' : 'neutral'}>

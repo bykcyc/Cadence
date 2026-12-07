@@ -20,11 +20,12 @@ export class WavWriter {
   private closing: Promise<void> | null = null
   /** First failure of this track (a write error such as a full disk, or a failed close). */
   private error: Error | null = null
-  /** That failure came while the track was still being written, not at its close. */
-  private failedWhileWriting = false
+  /** That failure was the file's stream failing (a write, also one that came out only at the close,
+   *  or the opening of the file), not the close itself: the file ends where it stopped. */
+  private streamFailed = false
   private overflowLogged = false
-  /** Told once, at the first failure while the track is still being written (not at its close): the
-   *  recorder tells the user that the track saves nothing more. */
+  /** Told once, at the first failure while the track is still being written (not once its close has
+   *  begun): the recorder tells the user that the track saves nothing more. */
   onFail: ((error: Error) => void) | null = null
 
   constructor(
@@ -41,23 +42,24 @@ export class WavWriter {
   start(): void {
     const stream = createWriteStream(this.filePath)
     // Without a listener a write error (disk full, drive gone) is an uncaught exception, and the
-    // recording would carry on as if the track were fine.
-    stream.on('error', (e) => this.fail(e))
+    // recording would carry on as if the track were fine. Also after Stop: see writeError.
+    stream.on('error', (e) => this.fail(e, 'write'))
     this.stream = stream
     stream.write(buildWavHeader(this.format, 0))
   }
 
-  /** Marks the track as failed, once, with a line in main.log. Later chunks are dropped. */
-  private fail(e: unknown): void {
+  /** Marks the track as failed, once, with a line in main.log. Later chunks are dropped. 'write': the
+   *  file's stream failed, whenever that came out (see writeError); 'close': the close itself did. */
+  private fail(e: unknown, kind: 'write' | 'close'): void {
     if (this.error) return
     this.error = e instanceof Error ? e : new Error(String(e))
+    this.streamFailed = kind === 'write'
     log(
       'error',
       `recorder: writing ${basename(this.filePath)} failed after ${this.durationSec.toFixed(1)} s of audio, the track stops there:`,
       this.error.message
     )
-    if (this.finalized) return // a failed close: the finalize logs and handles it
-    this.failedWhileWriting = true
+    if (this.finalized) return // at the close: the finalize logs and handles it
     try {
       this.onFail?.(this.error)
     } catch {
@@ -80,11 +82,14 @@ export class WavWriter {
     return this.error !== null
   }
 
-  /** The failure that stopped this track while it was still being written (a full disk, a drive
-   *  that went away), or null: its file ends there (at durationSec, once finalized). A failure only
-   *  at the close is not one: the track was written to the end. */
+  /** The write failure that stopped this track's file (a full disk, a drive that went away), or null:
+   *  its file ends there (at durationSec, once finalized). Also one that came out only after Stop:
+   *  chunks still queued then that could not be flushed, or the 'error' of an earlier write, which the
+   *  stream emits only once it has closed its file. A failure of the close itself is not one (the
+   *  header could not be patched, or the close took over CLOSE_TIMEOUT_MS): the file then holds
+   *  what the stream wrote. */
   get writeError(): Error | null {
-    return this.failedWhileWriting ? this.error : null
+    return this.streamFailed ? this.error : null
   }
 
   /** Duration in seconds from bytes written (after finalize: from what is on disk). */
@@ -109,13 +114,18 @@ export class WavWriter {
     const ended = await new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), CLOSE_TIMEOUT_MS)
       // Also called (with an error) when the stream has failed: it never waits forever on that.
-      stream.end(() => {
+      // That is a write failure, as while recording: the last chunks could not be flushed, or an
+      // earlier write failed and its 'error' comes only once the stream has closed its file, maybe
+      // after this close. Taken here, before the file is measured, with the stream's own error (the
+      // one passed after an earlier failure only says that the stream was destroyed).
+      stream.end((err?: Error | null) => {
         clearTimeout(timer)
+        if (err) this.fail(stream.errored ?? err, 'write')
         resolve(true)
       })
     })
     if (!ended) {
-      this.fail(new Error(`closing the file took over ${CLOSE_TIMEOUT_MS / 1000} s`))
+      this.fail(new Error(`closing the file took over ${CLOSE_TIMEOUT_MS / 1000} s`), 'close')
       return
     }
     try {
@@ -138,7 +148,7 @@ export class WavWriter {
         await fh.close()
       }
     } catch (e) {
-      this.fail(e)
+      this.fail(e, 'close')
     }
   }
 

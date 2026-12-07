@@ -169,6 +169,41 @@ describe('trackHealth()', () => {
     })
   })
 
+  it('ends the last break at the cut when the file stopped while the device was gone', () => {
+    // The headset went away at 5:00 and the disk filled up at 30:00; the headset came back only
+    // after that, when the file no longer grew, so its break was noted up to the cut.
+    const enospc = 'ENOSPC: no space left on device, write'
+    expect(
+      trackHealth({
+        samples: 48_000 * 1800,
+        peak: 0.4,
+        start: { status: 'live', device: 'Headset' },
+        gaps: [[300, 1800.3]],
+        writeFailed: { atSec: 1800, error: enospc }
+      })
+    ).toEqual({ status: 'ok', device: 'Headset', endedAtSec: 1800, writeError: enospc, gaps: [[300, 1800]] })
+    // The mic did not open at the start and opened only after the cut: the whole file is silence.
+    expect(
+      trackHealth({
+        samples: 48_000 * 1800,
+        peak: 0.4,
+        start: { status: 'live', device: 'Headset' },
+        gaps: [[0, 1800.3]],
+        writeFailed: { atSec: 1800, error: enospc }
+      })
+    ).toEqual({ status: 'ok', device: 'Headset', endedAtSec: 1800, writeError: enospc, gaps: [[0, 1800]] })
+    // The headset never came back: it ended the track first, and the file failure is left out.
+    expect(
+      trackHealth({
+        samples: 48_000 * 1800,
+        peak: 0.4,
+        start: { status: 'live', device: 'Headset' },
+        endedAtSec: 300,
+        writeFailed: { atSec: 1800, error: enospc }
+      })
+    ).toEqual({ status: 'ok', device: 'Headset', endedAtSec: 300 })
+  })
+
   it('names a write failure that has no message, and ignores a junk point', () => {
     expect(
       trackHealth({ samples: 96_000, peak: 0.2, start: live, writeFailed: { atSec: 12.34, error: '' } })

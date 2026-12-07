@@ -4,6 +4,43 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.21] - 2026-12-07
+
+### Fixed
+- **"Key rejected" no longer shows up when the key is fine.** In 0.2.20 every HTTP 403 from the LLM
+  provider was reported as a rejected API key. OpenRouter answers 403 when a content filter refused
+  the text (its own, the upstream provider's, for example Alibaba's for some DeepSeek models, or the
+  model's) or when a key spending limit is reached; a wrong key is 401. Such a refusal now reads
+  "OpenRouter: content filter" under the dictation overlay, and the notification gives the provider's
+  reason and suggests another model. Any other 403, including a guardrail you set up on the OpenRouter
+  key, shows the provider's reason. The dictated text is still pasted without AI processing, as before.
+- **A cut-off AI answer is no longer taken as finished.** A provider can report a failure inside a
+  reply that already started: an error in the stream or next to the partial text (OpenRouter), a
+  refusal by the model (finish reason "content_filter"), or a generation that broke off (DeepSeek's
+  "insufficient_system_resource" and "aborted"). Before, dictation pasted the cut-off polish as the
+  result, and the notes job saved cut-off notes as finished. Now dictation pastes the raw transcript
+  with the right caption, and the notes job stops with the reason.
+- **Mistral's reasoning models work for dictation and notes.** Their answer comes as a list of chunks
+  with the model's thinking in front. Dictation polish and translation failed on it every time ("not
+  processed by AI"), and notes lost their first words. Now the answer text is read from the list and
+  the thinking is left out.
+- **The log no longer gets your text from a moderation error.** OpenRouter's moderation error quotes
+  the flagged part of the input (`flagged_input`); that field is now left out of main.log, and a
+  model's refusal text is not put into the error message.
+- **A track whose last audio could not be saved is marked as cut off.** When a write failed while the
+  last audio was being flushed at Stop (for example the disk filled up just then), 0.2.20 described the
+  track as complete. Now meeting.json gets the real end of the file (`endedAtSec`) and the error
+  (`writeError`), and the badge says where the track is cut off.
+- **The badge tells the truth when a file stopped during a device outage.** If a track's device went
+  away and its file could no longer be written before the device came back, the badge said "cut off
+  at" the moment of the write error and the outage disappeared. Now the track ends where the device went
+  away, and the tooltip says both. A track whose device was missing from the start shows as not
+  recorded. API.md explains how `writeError` and the last gap fit together.
+
+### Changed
+- The code that writes track health into meeting.json at every save moved from recording.ts into a
+  module of its own with tests (`src/main/recording-files.ts`). Behavior is unchanged.
+
 ## [0.2.20] - 2026-12-07
 
 ### Added

@@ -10,7 +10,8 @@ import { currentApiKey, currentModel } from '@shared/notes'
 import { broadcast } from '../broadcast'
 import { mt } from '../i18n'
 import { log } from '../logger'
-import { describeRequestError, httpErrorText, requestErrorText } from '../providers/llm-errors'
+import { describeRequestError, httpErrorText, logSafeBody, requestErrorText } from '../providers/llm-errors'
+import { readSseLine } from '../providers/reply'
 
 const PROVIDER_ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
@@ -96,8 +97,9 @@ export async function runNotes(meetingId: string): Promise<void> {
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
-      // Raw provider response → log; user sees a clean message (401/403 key, 402 balance, 429, 5xx).
-      log('warn', `${settings.notesProvider} API ${res.status}: ${detail.slice(0, 500)}`)
+      // Raw provider response → log (without a moderation excerpt of the user's text); the user sees
+      // a clean message (401 key, 402 balance, 403 refusal or content filter, 429, 5xx).
+      log('warn', `${settings.notesProvider} API ${res.status}: ${logSafeBody(detail)}`)
       const text = httpErrorText(settings.notesProvider, res.status, detail)
       throw new Error(mt(text.key, text.vars).trim())
     }
@@ -119,26 +121,27 @@ export async function runNotes(meetingId: string): Promise<void> {
       const lines = buffer.split('\n')
       buffer = lines.pop() ?? '' // keep the last, possibly-partial line for the next chunk
       for (const raw of lines) {
-        const line = raw.trim()
-        if (!line || line.startsWith(':') || !line.startsWith('data:')) continue
-        const payload = line.slice(5).trim()
-        if (payload === '[DONE]') {
+        const item = readSseLine(settings.notesProvider, raw)
+        if (item.kind === 'done') {
           streamDone = true
           break
         }
-        try {
-          const delta = (JSON.parse(payload)?.choices?.[0]?.delta?.content as string) ?? ''
-          if (delta) {
-            content += delta
-            progress(
-              meetingId,
-              'running',
-              mt('notes.generating'),
-              Math.min(content.length / ESTIMATED_LEN, 0.95)
-            )
-          }
-        } catch {
-          /* keep-alive or a JSON object split across chunks — ignore */
+        if (item.kind === 'failure') {
+          // A failure after the 200 status comes inside the stream (OpenRouter: an error chunk, for
+          // example a content filter of the upstream provider; any provider: a finish_reason such as
+          // content_filter). The notes so far are cut off, so they are not saved as finished.
+          log('warn', `${settings.notesProvider} stream failed: ${item.failure.detail}`)
+          void reader.cancel().catch(() => {})
+          throw new Error(mt(item.failure.text.key, item.failure.text.vars).trim())
+        }
+        if (item.kind === 'text') {
+          content += item.text
+          progress(
+            meetingId,
+            'running',
+            mt('notes.generating'),
+            Math.min(content.length / ESTIMATED_LEN, 0.95)
+          )
         }
       }
     }
