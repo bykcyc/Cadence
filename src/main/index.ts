@@ -13,9 +13,10 @@ import { recordingStore } from './state'
 import { startRecording, stopRecording } from './recording'
 import { listMeetings, getMeeting } from './meetings'
 import { runTranscription } from './jobs/transcribe'
+import { recoverInterruptedJobs } from './jobs/recover'
 import { registerMediaSchemePrivileges, registerMediaProtocol } from './media-protocol'
 import { applyContentSecurityPolicy } from './security'
-import { stopWorker } from './ml-manager'
+import { shutdownWorkers } from './ml-manager'
 import { startWatcher, stopWatcher } from './watcher'
 import { startLocalApi, stopLocalApi } from './local-api'
 import { initHistory } from './dictation-history'
@@ -46,7 +47,8 @@ async function runSelfTestRecord(): Promise<void> {
   app.quit()
 }
 
-/** Transcribe the newest meeting then quit. Verification only (--selftest-transcribe). */
+/** Transcribe the newest meeting(s) then quit. Verification only (--selftest-transcribe).
+ *  `--selftest-count=N` starts the N newest at once (exercises the one-at-a-time job queue). */
 async function runSelfTestTranscribe(): Promise<void> {
   await delay(800)
   const meetings = await listMeetings()
@@ -56,11 +58,16 @@ async function runSelfTestTranscribe(): Promise<void> {
     app.quit()
     return
   }
-  const id = meetings[0].id
-  console.log('[selftest] transcribing', id)
-  await runTranscription(id, false)
-  const m = await getMeeting(id)
-  console.log('[selftest] transcript status:', m?.artifacts.transcript.status)
+  const countArg = process.argv.find((a) => a.startsWith('--selftest-count='))
+  const count = Math.max(1, Number(countArg?.split('=')[1]) || 1)
+  const ids = meetings.slice(0, count).map((m) => m.id)
+  console.log('[selftest] transcribing', ids.join(', '))
+  await Promise.all(ids.map((id) => runTranscription(id, false)))
+  for (const id of ids) {
+    const m = await getMeeting(id)
+    const a = m?.artifacts.transcript
+    console.log(`[selftest] ${id} transcript status: ${a?.status}${a?.error ? ` (${a.error})` : ''}`)
+  }
   setQuitting(true)
   app.quit()
 }
@@ -117,6 +124,8 @@ if (!gotLock) {
     initSettings()
     initHistory()
     await ensureRecordsDir()
+    // Before any job can start: un-stick meetings left "running" by a previous run that was cut short.
+    await recoverInterruptedJobs()
     applyContentSecurityPolicy()
     registerMediaProtocol()
     // Skip autostart registration in automation runs so a temp build path
@@ -168,7 +177,7 @@ if (!gotLock) {
   })
 
   app.on('before-quit', () => {
-    stopWorker()
+    shutdownWorkers()
     stopWatcher()
     stopLocalApi()
     stopDictation()

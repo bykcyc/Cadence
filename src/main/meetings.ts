@@ -128,12 +128,15 @@ export async function listMeetings(): Promise<Meeting[]> {
   return meetings
 }
 
+let tmpSeq = 0
+
 /** Atomic write of meeting.json (temp file + rename). */
 export async function writeMeeting(meeting: Meeting): Promise<Meeting> {
   const folder = meetingFolder(meeting.id)
   await mkdir(folder, { recursive: true })
   const target = join(folder, 'meeting.json')
-  const tmp = join(folder, `meeting.json.tmp-${process.pid}`)
+  // Unique per write: two overlapping writes must not share (and clobber/rename) one temp file.
+  const tmp = join(folder, `meeting.json.tmp-${process.pid}-${++tmpSeq}`)
   await writeFile(tmp, JSON.stringify(meeting, null, 2), 'utf8')
   await rename(tmp, target)
   return meeting

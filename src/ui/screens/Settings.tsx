@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { FolderOpen, Activity, Square, Copy, Trash2, ChevronDown } from 'lucide-react'
+import { FolderOpen, Activity, Square, Copy, Trash2, ListFilter } from 'lucide-react'
 import { useApp } from '../state/app'
 import { Button, Card, Spinner, Toggle } from '../components/ui'
+import { ModelPickerModal } from '../components/ModelPicker'
 import { cn } from '../lib/cn'
 import { startLevelMonitor, type LevelMonitor } from '../recorder/monitor'
 import { DEFAULT_NOTES_PROMPT, DEFAULT_MODELS } from '@shared/notes'
@@ -296,10 +297,7 @@ export function SettingsScreen(): ReactNode {
   useEffect(() => void window.api.app.getVersion().then(setVersion), [])
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([])
   const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([])
-  const [orModels, setOrModels] = useState<string[]>([])
-  const [modelsMsg, setModelsMsg] = useState('')
-  const [loadingModels, setLoadingModels] = useState(false)
-  const [modelOpen, setModelOpen] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const [monitoring, setMonitoring] = useState(false)
   const [levels, setLevels] = useState({ mic: 0, system: 0 })
@@ -340,20 +338,6 @@ export function SettingsScreen(): ReactNode {
   }
 
   const set = (patch: Partial<AppSettings>): void => void updateSettings(patch)
-
-  const fetchModels = async (): Promise<void> => {
-    setLoadingModels(true)
-    setModelsMsg('')
-    const res = await window.api.llm.getModels(settings.notesApiKeys?.openrouter ?? '')
-    setLoadingModels(false)
-    if (res.models) {
-      setOrModels(res.models)
-      setModelsMsg(t('llm.modelsLoaded', { n: res.models.length }))
-      setModelOpen(true) // auto-open the picker so it's obvious the list is now selectable
-    } else {
-      setModelsMsg(t('llm.modelsError'))
-    }
-  }
 
   const toggleMonitor = async (): Promise<void> => {
     if (monitoring) {
@@ -526,77 +510,37 @@ export function SettingsScreen(): ReactNode {
                   one's model (no more leftover OpenRouter model after switching to DeepSeek). */}
               {(() => {
                 const provider = settings.notesProvider
-                const isOr = provider === 'openrouter'
                 const modelValue = settings.notesModels?.[provider] ?? DEFAULT_MODELS[provider] ?? ''
                 const setModel = (m: string): void =>
                   set({ notesModels: { ...settings.notesModels, [provider]: m } })
-                const matches =
-                  isOr && orModels.length > 0
-                    ? orModels.filter((m) => m.toLowerCase().includes(modelValue.toLowerCase())).slice(0, 200)
-                    : []
                 return (
-                  <div className="relative">
+                  <>
+                    {/* Free text stays possible (any model id); for OpenRouter the catalog is
+                        picked from a full-size modal instead of a cramped dropdown. */}
                     <input
-                      className={cn(inputClass(), isOr && orModels.length > 0 && 'pr-8')}
+                      className={inputClass()}
                       placeholder={DEFAULT_MODELS[provider] || 'model-id'}
                       value={modelValue}
-                      onChange={(e) => {
-                        setModel(e.target.value)
-                        if (isOr) setModelOpen(true)
-                      }}
-                      onFocus={() => isOr && orModels.length > 0 && setModelOpen(true)}
-                      onBlur={() => window.setTimeout(() => setModelOpen(false), 150)}
+                      title={modelValue}
+                      onChange={(e) => setModel(e.target.value)}
                     />
-                    {isOr && orModels.length > 0 && (
-                      <button
-                        type="button"
-                        aria-label={t('field.getModels')}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                        onMouseDown={(e) => {
-                          e.preventDefault()
-                          setModelOpen((o) => !o)
-                        }}
-                      >
-                        <ChevronDown
-                          className={cn('h-4 w-4 transition-transform', modelOpen && 'rotate-180')}
-                        />
-                      </button>
+                    {provider === 'openrouter' && (
+                      <Button variant="secondary" onClick={() => setPickerOpen(true)}>
+                        <ListFilter className="h-4 w-4" />
+                        {t('field.chooseModel')}
+                      </Button>
                     )}
-                    {isOr && modelOpen && matches.length > 0 && (
-                      <div className="absolute right-0 top-full z-20 mt-1 max-h-64 w-64 overflow-y-auto rounded-lg border border-neutral-200 bg-white py-1 shadow-lg dark:border-neutral-600 dark:bg-neutral-900">
-                        {matches.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            className="block w-full truncate px-2.5 py-1.5 text-left text-sm text-neutral-700 hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-neutral-700/60"
-                            // onMouseDown (not onClick) + preventDefault: fires before the input's
-                            // onBlur, so the selection registers without the dropdown closing first.
-                            onMouseDown={(e) => {
-                              e.preventDefault()
-                              setModel(m)
-                              setModelOpen(false)
-                            }}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
+                    {provider === 'openrouter' && pickerOpen && (
+                      <ModelPickerModal
+                        current={modelValue}
+                        apiKey={settings.notesApiKeys?.openrouter ?? ''}
+                        onPick={setModel}
+                        onClose={() => setPickerOpen(false)}
+                      />
                     )}
-                  </div>
+                  </>
                 )
               })()}
-              {settings.notesProvider === 'openrouter' && (
-                <div className="flex items-center gap-2">
-                  {modelsMsg && <span className="text-xs text-neutral-500">{modelsMsg}</span>}
-                  <Button
-                    variant="secondary"
-                    onClick={() => void fetchModels()}
-                    disabled={loadingModels || !settings.notesApiKeys?.openrouter}
-                  >
-                    {loadingModels ? <Spinner /> : t('field.getModels')}
-                  </Button>
-                </div>
-              )}
             </div>
           </Row>
           <Row label={t('field.apiKey')}>

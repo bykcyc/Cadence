@@ -29,7 +29,7 @@ import { beginCapture, endCapture } from './hotkeys'
 import { openLogs } from './logger'
 import { broadcast } from './broadcast'
 import { mt } from './i18n'
-import type { AppSettings } from '@shared/types'
+import type { AppSettings, LlmModelInfo } from '@shared/types'
 
 export function registerIpc(): void {
   registerRecorderIpc()
@@ -112,18 +112,39 @@ export function registerIpc(): void {
   // Fetch the list of available models from OpenRouter (validates the key too).
   ipcMain.handle(
     IPC.llmGetModels,
-    async (_e, apiKey: string): Promise<{ models?: string[]; error?: string }> => {
+    async (_e, apiKey: string): Promise<{ models?: LlmModelInfo[]; error?: string }> => {
       try {
+        // The catalog is public: the key is sent only if present (no key needed to browse).
         const res = await fetch('https://openrouter.ai/api/v1/models', {
           headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
           signal: AbortSignal.timeout(20_000)
         })
         if (!res.ok) return { error: `HTTP ${res.status}` }
-        const data = (await res.json()) as { data?: { id?: string }[] }
-        const models = (data.data ?? [])
-          .map((m) => m.id)
-          .filter((id): id is string => typeof id === 'string')
-          .sort()
+        const data = (await res.json()) as {
+          data?: {
+            id?: string
+            name?: string
+            context_length?: number
+            pricing?: { prompt?: string; completion?: string }
+          }[]
+        }
+        // Per-token price string to USD per 1M tokens; negative (-1 = variable, routers) to null.
+        const perM = (v: string | undefined): number | null => {
+          const n = Number(v)
+          return v !== undefined && Number.isFinite(n) && n >= 0 ? n * 1_000_000 : null
+        }
+        const models: LlmModelInfo[] = []
+        for (const m of data.data ?? []) {
+          if (typeof m.id !== 'string' || !m.id) continue
+          models.push({
+            id: m.id,
+            name: typeof m.name === 'string' && m.name ? m.name : m.id,
+            contextLength: typeof m.context_length === 'number' ? m.context_length : null,
+            promptPrice: perM(m.pricing?.prompt),
+            completionPrice: perM(m.pricing?.completion)
+          })
+        }
+        models.sort((a, b) => a.id.localeCompare(b.id))
         return { models }
       } catch (e) {
         return { error: e instanceof Error ? e.message : String(e) }

@@ -4,6 +4,38 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.17] - 2026-12-07
+
+### Changed
+- **New OpenRouter model picker.** "Choose model…" opens a full-size window with the whole OpenRouter
+  catalog (several hundred models): search by name or ID, a "Free only" filter, price per 1M tokens and
+  context size for every model, keyboard navigation (arrows, Enter, Esc). The current model is
+  highlighted on open; OK saves the choice. The model ID can still be typed by hand, and browsing the
+  catalog no longer needs an API key. The old dropdown only ever showed models matching the text already
+  in the field, so with a model set it showed just that one and could not be scrolled.
+
+### Fixed
+- **Transcriptions stuck "in progress" forever.** If the app was closed or restarted while a
+  transcription was running, the recording stayed marked as running: spinner forever, buttons disabled,
+  no way to start it again. On startup Cadence now detects these interrupted jobs: it restores the
+  previous result if one exists, otherwise marks the job "Interrupted (the app was closed). Run it again.", and removes the
+  leftover temporary audio.
+- **Transcriptions failed after exactly 5 minutes ("stream lost" → "terminated").** The app's HTTP
+  client silently dropped any request the recognition engine was quiet on for 5 minutes (busy with
+  other jobs, downloading the model, clustering speakers), took that for a crash, killed the healthy
+  engine and started over, which hit the same limit again. Engine requests no longer have that hidden
+  limit, and the engines send a heartbeat during long silent steps.
+- **Starting many transcriptions at once crashed the engine.** All jobs were sent to the recognition
+  engine simultaneously; on long recordings it ran out of memory, and the automatic restart then
+  started several engines that killed each other. Transcriptions now run **one at a time** (the rest
+  show "Waiting in queue…"), and a crash triggers a single clean restart.
+- **Very long recordings (several hours) used a lot of memory.** The engine now reads audio piece by
+  piece instead of loading the whole file, and a recording where nothing could be recognized reports an
+  error instead of an empty transcript.
+- A recognition engine that stops responding is now detected (no progress for 10 minutes) and
+  restarted, instead of a hard 1-hour limit that could cut off legitimately long jobs. Engine crashes are
+  now written to the log with the reason.
+
 ## [0.2.16] — 2026-06-17
 
 ### Fixed

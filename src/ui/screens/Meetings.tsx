@@ -24,6 +24,18 @@ import { mediaUrl } from '../lib/media'
 import { cn } from '../lib/cn'
 import { Badge, Button, Card, IconButton, Spinner, Toggle } from '../components/ui'
 
+/** A job that is running or waiting in the (one-at-a-time) ML queue. */
+function isBusy(status: string | undefined): boolean {
+  return status === 'running' || status === 'queued'
+}
+
+/** Busy state of one job. A live job event from this session is authoritative — every job ends with
+ *  a done/error event — so a stale status left in meeting.json (e.g. a failed write) can't pin the
+ *  spinner forever. Without one (fresh window), fall back to the stored status. */
+function jobBusy(job: { status: string } | undefined, stored: string): boolean {
+  return job ? isBusy(job.status) : isBusy(stored)
+}
+
 type Filter = 'all' | 'unprocessed' | 'processed'
 
 function meetingIdFromHash(): string | null {
@@ -96,7 +108,7 @@ function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
     <div className="flex items-center gap-1.5">
       {items.map((it) => {
         const job = jobs[jobKey(meeting.id, it.key)]
-        const running = it.artifact.status === 'running' || job?.status === 'running'
+        const running = jobBusy(job, it.artifact.status)
         const done = it.artifact.status === 'done'
         const error = it.artifact.status === 'error'
         const Icon = it.icon
@@ -549,7 +561,7 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
   const [notes, setNotes] = useState<string | null>(null)
   const n = meeting.artifacts.notes
   const job = jobs[jobKey(meeting.id, 'notes')]
-  const running = n.status === 'running' || job?.status === 'running'
+  const running = jobBusy(job, n.status)
   const hasTranscript =
     meeting.artifacts.transcript.status === 'done' ||
     meeting.artifacts.diarizedTranscript.status === 'done'
@@ -761,8 +773,8 @@ function TranscriptSection({ meeting }: { meeting: Meeting }): ReactNode {
   const dA = meeting.artifacts.diarizedTranscript
   const tJob = jobs[jobKey(meeting.id, 'transcript')]
   const dJob = jobs[jobKey(meeting.id, 'diarizedTranscript')]
-  const tRunning = tA.status === 'running' || tJob?.status === 'running'
-  const dRunning = dA.status === 'running' || dJob?.status === 'running'
+  const tRunning = jobBusy(tJob, tA.status)
+  const dRunning = jobBusy(dJob, dA.status)
 
   useEffect(() => {
     if (tA.status === 'done' && tA.path) {

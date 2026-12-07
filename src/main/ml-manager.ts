@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
+import { request as httpRequest } from 'node:http'
 import { IPC } from '@shared/ipc'
 import type { MlState } from '@shared/types'
 import { broadcast } from './broadcast'
@@ -14,18 +15,34 @@ import { mt } from './i18n'
 const PYTORCH_INDEX = 'https://download.pytorch.org/whl/cu124'
 
 let state: MlState = { status: 'idle', message: '', device: null, progress: null }
-let proc: ChildProcess | null = null
-let port = 0
-let readyPromise: Promise<string> | null = null
+
+/** One managed Python worker process. ALL of its lifecycle state lives here, and every async step
+ *  checks `gen` (bumped on each stop), so a late 'exit' from a killed process — or a start that was
+ *  overtaken by a stop — can never clobber the state of its replacement. (Before this, N requests
+ *  failing at once each killed the freshly-respawned worker and an old process's exit handler nulled
+ *  the new one's state: orphaned python processes, 4 workers at once, "did not become healthy".) */
+interface WorkerSlot {
+  name: 'ml' | 'onnx' // log prefix
+  proc: ChildProcess | null
+  baseUrl: string | null // set once the worker answered /health
+  ready: Promise<string> | null
+  gen: number
+}
+
+// Diarization (pyannote) runs on the NeMo/torch worker.
+const nemoSlot: WorkerSlot = { name: 'ml', proc: null, baseUrl: null, ready: null, gen: 0 }
 
 // ASR runs on the ONNX worker (Parakeet via onnx-asr, no torch/NeMo) in one of two devices,
 // chosen by settings.asrDevice: 'cpu' (lightweight default) or 'gpu' (onnxruntime-gpu, ~7x faster).
-// Diarization always stays on the NeMo/torch worker above.
 type OnnxDevice = 'cpu' | 'gpu'
-let onnxProc: ChildProcess | null = null
-let onnxPort = 0
-let onnxReadyPromise: Promise<string> | null = null
-let onnxDevice: OnnxDevice | null = null // device of the currently-running onnx worker
+const onnxSlot: WorkerSlot = { name: 'onnx', proc: null, baseUrl: null, ready: null, gen: 0 }
+let onnxDevice: OnnxDevice | null = null // device of the current (starting or running) onnx worker
+
+/** Thrown inside a start that a stop overtook — the caller transparently joins the fresh start. */
+class Superseded extends Error {}
+
+/** Processes we killed on purpose — their exit is expected and must not be logged as a crash. */
+const intentionalKills = new WeakSet<ChildProcess>()
 
 function setState(patch: Partial<MlState>): void {
   state = { ...state, ...patch }
@@ -329,9 +346,16 @@ async function runSetup(): Promise<string> {
   return python
 }
 
-async function waitForHealth(baseUrl: string, timeoutMs = 120_000): Promise<void> {
+async function waitForHealth(
+  baseUrl: string,
+  shouldAbort: () => boolean,
+  timeoutMs = 120_000
+): Promise<void> {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
+    // Stop polling the moment the process is gone (crashed, or killed by a stop) instead of
+    // hammering a dead port for the full timeout.
+    if (shouldAbort()) return
     try {
       const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(3000) })
       if (res.ok) {
@@ -347,208 +371,349 @@ async function waitForHealth(baseUrl: string, timeoutMs = 120_000): Promise<void
   throw new Error('ML worker did not become healthy in time')
 }
 
-async function spawnWorker(python: string): Promise<string> {
-  port = await getFreePort()
+/** Kill the slot's worker (if any) and invalidate any start in flight. `intentional` = a deliberate
+ *  stop (quit / device switch), whose exit is not logged as a crash. */
+function stopSlot(slot: WorkerSlot, intentional = true): void {
+  slot.gen++
+  const p = slot.proc
+  slot.proc = null
+  slot.baseUrl = null
+  slot.ready = null
+  if (slot === onnxSlot) onnxDevice = null
+  if (p && p.exitCode === null) {
+    if (intentional) intentionalKills.add(p)
+    p.kill()
+  }
+}
+
+/** Crash recovery: restart only if the worker that just failed is still the current one. When
+ *  several requests fail at once, the first one restarts the worker and the rest join that restart
+ *  (instead of each killing the previous one's fresh worker). Not "intentional": the dying worker's
+ *  exit code + stderr tail still go to main.log. */
+function stopSlotIfCurrent(slot: WorkerSlot, baseUrl: string): void {
+  if (slot.baseUrl === baseUrl) stopSlot(slot, false)
+}
+
+/** Spawn a worker into `slot` (for start generation `gen`) and wait until it answers /health. */
+async function spawnInSlot(
+  slot: WorkerSlot,
+  gen: number,
+  python: string,
+  args: string[],
+  env: NodeJS.ProcessEnv
+): Promise<string> {
+  const port = await getFreePort()
+  if (gen !== slot.gen) throw new Superseded()
   const baseUrl = `http://127.0.0.1:${port}`
   setState({ status: 'starting', message: mt('ml.startingEngine'), progress: null })
 
-  proc = spawn(python, [workerScript(), '--port', String(port), '--warmup'], {
-    windowsHide: true,
-    env: { ...process.env, PYTHONIOENCODING: 'utf-8', KMP_DUPLICATE_LIB_OK: 'TRUE' }
+  const child = spawn(python, [...args, '--port', String(port)], { windowsHide: true, env })
+  slot.proc = child
+  // Keep the last stderr lines so a crash can be explained in main.log (console output is lost
+  // in a packaged build).
+  const tail: string[] = []
+  child.stdout?.on('data', (b: Buffer) => console.log(`[${slot.name}]`, b.toString().trim()))
+  child.stderr?.on('data', (b: Buffer) => {
+    const s = b.toString().trim()
+    console.log(`[${slot.name}:err]`, s)
+    // onnxruntime writes some warnings as UTF-16 with ANSI colors — strip NULs/escapes for the log.
+    const clean = s.replace(/\u0000/g, '').replace(/\x1b\[[0-9;]*m/g, '') // eslint-disable-line no-control-regex
+    for (const l of clean.split(/\r?\n/)) if (l.trim()) tail.push(l.trim().slice(0, 300))
+    if (tail.length > 12) tail.splice(0, tail.length - 12)
   })
-  proc.stdout?.on('data', (b: Buffer) => console.log('[ml]', b.toString().trim()))
-  proc.stderr?.on('data', (b: Buffer) => console.log('[ml:err]', b.toString().trim()))
-  proc.on('close', (code) => {
-    console.log('[ml] worker exited', code)
-    proc = null
-    readyPromise = null
+  let exitCode: number | null | undefined // undefined = still running
+  child.on('error', (err) => {
+    // spawn failure (e.g. python.exe missing): 'exit' may never fire — treat it as an exit.
+    if (exitCode === undefined) exitCode = null
+    log('error', `${slot.name} worker spawn error:`, err.message)
+    if (slot.proc === child) {
+      slot.proc = null
+      slot.baseUrl = null
+      slot.ready = null
+    }
+  })
+  child.on('exit', (code) => {
+    exitCode = code
+    if (!intentionalKills.has(child)) {
+      log('warn', `${slot.name} worker exited (code ${code})`, tail.slice(-6).join(' | '))
+    }
+    // Only the CURRENT worker's exit may reset the slot — never a replaced one's.
+    if (slot.proc !== child) return
+    slot.proc = null
+    slot.baseUrl = null
+    slot.ready = null
+    if (slot === onnxSlot) onnxDevice = null
     if (state.status === 'ready') setState({ status: 'idle', message: mt('ml.engineStopped') })
   })
 
-  await waitForHealth(baseUrl)
+  try {
+    await waitForHealth(baseUrl, () => exitCode !== undefined || gen !== slot.gen)
+  } catch (e) {
+    // Never became healthy: don't leave it running, and release the slot only if it's still ours.
+    if (exitCode === undefined) {
+      intentionalKills.add(child)
+      child.kill()
+    }
+    if (slot.proc === child) {
+      slot.proc = null
+      slot.baseUrl = null
+    }
+    throw e
+  }
+  if (gen !== slot.gen) throw new Superseded()
+  if (exitCode !== undefined) {
+    throw new Error(
+      `ML worker exited during startup (code ${exitCode})${tail.length ? `: ${tail.slice(-3).join(' | ')}` : ''}`
+    )
+  }
+  slot.baseUrl = baseUrl
   setState({ status: 'ready', message: mt('ml.engineReady'), progress: null })
-  log('info', 'ml worker ready', baseUrl, 'device=' + (state.device ?? '?'))
+  log('info', `${slot.name} worker ready`, baseUrl, 'device=' + (state.device ?? '?'))
   return baseUrl
 }
 
-/** Ensure the worker is set up and running; returns its base URL. */
-export function ensureReady(): Promise<string> {
-  if (readyPromise) return readyPromise
-  readyPromise = (async () => {
+/** Shared start/join logic for a slot. `start(gen)` builds the env (if needed) and spawns. */
+function ensureSlot(
+  slot: WorkerSlot,
+  start: (gen: number) => Promise<string>,
+  rejoin: () => Promise<string>
+): Promise<string> {
+  // Never spawn while quitting (a start overtaken by the quit-time stop would otherwise rejoin and
+  // launch a fresh, orphaned python process).
+  if (shuttingDown) return Promise.reject(new Error('ML engine is shutting down'))
+  if (slot.ready) return slot.ready
+  const gen = slot.gen
+  const self: { p: Promise<string> | null } = { p: null }
+  const p: Promise<string> = (async () => {
     try {
-      let python = findVenvPython()
-      if (!python) python = await runSetup()
-      return await spawnWorker(python)
+      return await start(gen)
     } catch (e) {
+      // A stop overtook this start (crash recovery / device switch) — join the fresh start.
+      if (e instanceof Superseded || gen !== slot.gen) return rejoin()
+      if (slot.ready === self.p) slot.ready = null
       const message = e instanceof Error ? e.message : String(e)
       setState({ status: 'error', message, progress: null })
-      log('error', 'ml engine failed to start:', message)
-      readyPromise = null
+      log('error', `${slot.name} engine failed to start:`, message)
       throw e
     }
   })()
-  return readyPromise
+  self.p = p
+  slot.ready = p
+  return p
 }
 
-async function spawnOnnxWorker(python: string, device: OnnxDevice): Promise<string> {
-  onnxPort = await getFreePort()
-  onnxDevice = device
-  const baseUrl = `http://127.0.0.1:${onnxPort}`
-  setState({ status: 'starting', message: mt('ml.startingEngine'), progress: null })
-
-  onnxProc = spawn(
-    python,
-    [onnxWorkerScript(), '--port', String(onnxPort), '--device', device, '--warmup'],
-    { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }
+/** Ensure the NeMo/torch (diarization) worker is set up and running; returns its base URL. */
+export function ensureReady(): Promise<string> {
+  return ensureSlot(
+    nemoSlot,
+    async (gen) => {
+      let python = findVenvPython()
+      if (!python) python = await runSetup()
+      if (gen !== nemoSlot.gen) throw new Superseded()
+      return spawnInSlot(nemoSlot, gen, python, [workerScript(), '--warmup'], {
+        ...process.env,
+        PYTHONIOENCODING: 'utf-8',
+        KMP_DUPLICATE_LIB_OK: 'TRUE'
+      })
+    },
+    ensureReady
   )
-  onnxProc.stdout?.on('data', (b: Buffer) => console.log('[onnx]', b.toString().trim()))
-  onnxProc.stderr?.on('data', (b: Buffer) => console.log('[onnx:err]', b.toString().trim()))
-  onnxProc.on('close', (code) => {
-    console.log('[onnx] worker exited', code)
-    onnxProc = null
-    onnxReadyPromise = null
-    onnxDevice = null
-  })
-
-  await waitForHealth(baseUrl)
-  setState({ status: 'ready', message: mt('ml.engineReady'), progress: null })
-  log('info', 'onnx worker ready', baseUrl, 'device=' + (state.device ?? '?'))
-  return baseUrl
 }
 
 /** Ensure the ONNX ASR worker is set up and running for the device in settings (cpu/gpu); returns
  *  its base URL. If a worker is already running for the other device, it is stopped and respawned. */
 export function ensureOnnxReady(): Promise<string> {
   const device: OnnxDevice = getSettings().asrDevice === 'gpu' ? 'gpu' : 'cpu'
-  if (onnxReadyPromise && onnxDevice && onnxDevice !== device) stopOnnxWorker()
-  if (onnxReadyPromise) return onnxReadyPromise
-  onnxReadyPromise = (async () => {
-    try {
+  if (onnxSlot.ready && onnxDevice && onnxDevice !== device) stopSlot(onnxSlot)
+  if (onnxSlot.ready) return onnxSlot.ready
+  onnxDevice = device
+  return ensureSlot(
+    onnxSlot,
+    async (gen) => {
       const python = await ensureOnnxPython(device)
-      return await spawnOnnxWorker(python, device)
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
-      setState({ status: 'error', message, progress: null })
-      log('error', 'onnx engine failed to start:', message)
-      onnxReadyPromise = null
-      throw e
-    }
-  })()
-  return onnxReadyPromise
+      if (gen !== onnxSlot.gen) throw new Superseded()
+      return spawnInSlot(
+        onnxSlot,
+        gen,
+        python,
+        [onnxWorkerScript(), '--device', device, '--warmup'],
+        { ...process.env, PYTHONIOENCODING: 'utf-8' }
+      )
+    },
+    ensureOnnxReady
+  )
 }
 
 /** A dropped connection (vs. an HTTP error or a timeout) — i.e. the worker process died. */
 function isWorkerDown(e: unknown): boolean {
   if (!(e instanceof Error)) return false
   if (e.name === 'TimeoutError' || e.name === 'AbortError') return false // genuine timeout, not a crash
-  const cause = (e as { cause?: { code?: string } }).cause?.code ?? ''
-  return /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|terminated|other side closed/i.test(
-    `${e.message} ${cause}`
+  const code =
+    (e as { code?: string }).code ?? (e as { cause?: { code?: string } }).cause?.code ?? ''
+  if (/^UND_ERR_.*TIMEOUT$/.test(code)) return false // a client-side timeout is not a crash
+  return /ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|aborted|other side closed/i.test(
+    `${e.message} ${code}`
   )
 }
 
 interface WorkerEngine {
+  slot: WorkerSlot
   ensure: () => Promise<string>
-  stop: () => void
 }
-const nemoEngine: WorkerEngine = { ensure: ensureReady, stop: stopNemoWorker }
-const onnxEngine: WorkerEngine = { ensure: ensureOnnxReady, stop: stopOnnxWorker }
+const nemoEngine: WorkerEngine = { slot: nemoSlot, ensure: ensureReady }
+const onnxEngine: WorkerEngine = { slot: onnxSlot, ensure: ensureOnnxReady }
 
-async function postTo<T>(
-  engine: WorkerEngine,
-  path: string,
-  body: unknown,
-  timeoutMs = 600_000,
-  canRetry = true
-): Promise<T> {
-  const baseUrl = await engine.ensure()
-  try {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs)
-    })
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '')
-      throw new Error(`worker ${path} failed: ${res.status} ${detail}`)
-    }
-    return (await res.json()) as T
-  } catch (e) {
-    // The ASR worker can hard-crash on a back-to-back call (a CUDA/Lhotse bug on Windows — a fresh
-    // worker always handles its first call fine). Recover transparently: stop the dead worker and
-    // retry the request once, which respawns it and runs on the fresh process.
-    if (canRetry && isWorkerDown(e)) {
-      log('warn', `ml worker connection lost on ${path} — restarting worker and retrying once`)
-      engine.stop()
-      return postTo<T>(engine, path, body, timeoutMs, false)
-    }
-    throw e
-  }
+/** The worker went silent: no stream data for the whole idle window. */
+function idleTimeoutError(path: string, idleMs: number): Error {
+  const e = new Error(
+    `ML worker stopped responding on ${path} (no progress for ${Math.round(idleMs / 60_000)} min)`
+  )
+  e.name = 'TimeoutError' // not a crash → isWorkerDown() won't retry it
+  return e
 }
 
 /**
- * Like postTo, but the worker streams NDJSON progress while it works:
+ * POST to a worker that streams NDJSON progress while it works:
  *   {"type":"progress","value":0..1}  (repeated)
  *   {"type":"result","data":<T>}      (final)
  *   {"type":"error","message":"..."}  (on failure)
- * Used for the CPU/ONNX transcription path so the UI can show a real percentage. Same
- * restart-and-retry-once recovery as postTo if the worker process dies mid-stream.
+ *   {"type":"ping"}                   (heartbeat while the worker is busy but has no % to report)
+ * so the UI can show a real percentage. The timeout is an IDLE timeout (no data for `idleMs`), not a
+ * total cap — a 7-hour recording legitimately takes long, but a wedged worker is caught. If the worker
+ * process dies mid-stream it is restarted and the request retried once.
+ *
+ * Uses node:http, NOT fetch: Node's fetch (undici) silently enforces 300 s headers/body timeouts and
+ * reports them as "fetch failed"/"terminated" — indistinguishable from a crash. Any silent phase over
+ * 5 min (model download, pyannote clustering, a worker busy with another request) then killed a
+ * HEALTHY worker and re-ran the job — the restart storm behind "transcriptions hang" (2026-11-08 log:
+ * every "stream lost" landed exactly ~5:03 after the worker came up).
  */
 async function postStream<T>(
   engine: WorkerEngine,
   path: string,
   body: unknown,
   onProgress?: (value: number) => void,
-  timeoutMs = 3_600_000,
+  idleMs = 10 * 60_000,
   canRetry = true
 ): Promise<T> {
   const baseUrl = await engine.ensure()
+  let idled = false
   try {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs)
-    })
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '')
-      throw new Error(`worker ${path} failed: ${res.status} ${detail}`)
-    }
-    if (!res.body) throw new Error(`worker ${path} returned no body`)
-
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buf = ''
-    let result: T | undefined
-    const handleLine = (line: string): void => {
-      const s = line.trim()
-      if (!s) return
-      const msg = JSON.parse(s) as { type?: string; value?: number; data?: T; message?: string }
-      if (msg.type === 'progress' && typeof msg.value === 'number') onProgress?.(msg.value)
-      else if (msg.type === 'result') result = msg.data
-      else if (msg.type === 'error') throw new Error(msg.message || `worker ${path} error`)
-    }
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf += decoder.decode(value, { stream: true })
-      let nl: number
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl)
-        buf = buf.slice(nl + 1)
-        handleLine(line)
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      const finish = (err: Error | null, value?: T): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) {
+          req.destroy()
+          reject(err)
+        } else resolve(value as T)
       }
-    }
-    handleLine(buf) // trailing line with no newline
-    if (result === undefined) throw new Error(`worker ${path} stream ended without a result`)
-    return result
+      const arm = (): void => {
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+          idled = true
+          finish(idleTimeoutError(path, idleMs))
+        }, idleMs)
+      }
+
+      const payload = JSON.stringify(body)
+      // agent:false → a fresh connection with no keep-alive pool and no socket timeouts.
+      const req = httpRequest(
+        `${baseUrl}${path}`,
+        {
+          method: 'POST',
+          agent: false,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload)
+          }
+        },
+        (res) => {
+          res.setEncoding('utf8')
+          if (res.statusCode !== 200) {
+            let detail = ''
+            res.on('data', (c: string) => (detail += c))
+            res.on('end', () =>
+              finish(new Error(`worker ${path} failed: ${res.statusCode} ${detail.slice(0, 500)}`))
+            )
+            res.on('error', (e) => finish(e))
+            return
+          }
+          let buf = ''
+          let result: T | undefined
+          let gotResult = false
+          const handleLine = (line: string): void => {
+            const s = line.trim()
+            if (!s) return
+            const msg = JSON.parse(s) as { type?: string; value?: number; data?: T; message?: string }
+            if (msg.type === 'progress' && typeof msg.value === 'number') onProgress?.(msg.value)
+            else if (msg.type === 'result') {
+              result = msg.data
+              gotResult = true
+            } else if (msg.type === 'error') throw new Error(msg.message || `worker ${path} error`)
+            // 'ping' and unknown types: just liveness (the timer was re-armed on receipt)
+          }
+          res.on('data', (chunk: string) => {
+            if (settled) return
+            arm()
+            buf += chunk
+            try {
+              let nl: number
+              while ((nl = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, nl)
+                buf = buf.slice(nl + 1)
+                handleLine(line)
+              }
+            } catch (e) {
+              finish(e instanceof Error ? e : new Error(String(e)))
+            }
+          })
+          res.on('end', () => {
+            try {
+              handleLine(buf) // trailing line with no newline
+            } catch (e) {
+              finish(e instanceof Error ? e : new Error(String(e)))
+              return
+            }
+            if (!gotResult) finish(new Error(`worker ${path} stream ended without a result`))
+            else finish(null, result)
+          })
+          // Connection dropped mid-response (worker died): 'aborted'/ECONNRESET.
+          res.on('error', (e) => finish(e))
+          res.on('close', () => {
+            if (!res.complete) {
+              const e = new Error(`worker ${path} connection aborted`) as Error & { code?: string }
+              e.code = 'ECONNRESET'
+              finish(e)
+            }
+          })
+        }
+      )
+      req.on('error', (e) => finish(e))
+      arm()
+      req.end(payload)
+    })
   } catch (e) {
+    if (idled) {
+      // Wedged worker: restart it so the NEXT job gets a fresh process, and fail this one clearly.
+      log('warn', `ml worker idle on ${path} for ${idleMs} ms — restarting it`)
+      stopSlotIfCurrent(engine.slot, baseUrl)
+      throw e
+    }
+    // The worker can die mid-request (e.g. out of memory). Recover transparently: restart it (once,
+    // shared by every request that hit the same crash) and retry this request on the fresh process.
+    // Never while quitting — the "crash" is our own shutdown.
     const endedNoResult = e instanceof Error && /ended without a result/.test(e.message)
-    if (canRetry && (isWorkerDown(e) || endedNoResult)) {
-      log('warn', `ml worker stream lost on ${path} — restarting worker and retrying once`)
-      engine.stop()
-      return postStream<T>(engine, path, body, onProgress, timeoutMs, false)
+    if (canRetry && !shuttingDown && (isWorkerDown(e) || endedNoResult)) {
+      log(
+        'warn',
+        `ml worker stream lost on ${path} (${e instanceof Error ? e.message : String(e)}) — restarting worker and retrying once`
+      )
+      stopSlotIfCurrent(engine.slot, baseUrl)
+      return postStream<T>(engine, path, body, onProgress, idleMs, false)
     }
     throw e
   }
@@ -592,29 +757,27 @@ export function diarizeAudio(
       min_speakers: opts.minSpeakers,
       max_speakers: opts.maxSpeakers
     },
-    onProgress
+    onProgress,
+    // pyannote's clustering step reports no progress and can run long on multi-hour audio.
+    30 * 60_000
   )
 }
 
-function stopNemoWorker(): void {
-  if (proc) {
-    proc.kill()
-    proc = null
-    readyPromise = null
-  }
-}
-
-function stopOnnxWorker(): void {
-  if (onnxProc) {
-    onnxProc.kill()
-    onnxProc = null
-    onnxReadyPromise = null
-  }
-  onnxDevice = null
-}
-
-/** Stop both ASR workers (e.g. on app quit). */
+/** Stop both ML workers (e.g. the ASR device changed); they restart on the next request. */
 export function stopWorker(): void {
-  stopNemoWorker()
-  stopOnnxWorker()
+  stopSlot(nemoSlot)
+  stopSlot(onnxSlot)
+}
+
+let shuttingDown = false
+
+/** True once the app started quitting (jobs failing now are being shut down, not broken). */
+export function isShuttingDown(): boolean {
+  return shuttingDown
+}
+
+/** App quit: stop both workers for good — no request may respawn them afterwards. */
+export function shutdownWorkers(): void {
+  shuttingDown = true
+  stopWorker()
 }

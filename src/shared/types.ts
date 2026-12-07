@@ -113,6 +113,16 @@ export interface AppSettings {
 
 export type NotesProvider = 'deepseek' | 'openrouter' | 'mistral'
 
+/** One model from the OpenRouter catalog, for the model picker. Prices are USD per 1M tokens;
+ *  null when the provider publishes no fixed price (routers such as openrouter/auto). */
+export interface LlmModelInfo {
+  id: string
+  name: string
+  contextLength: number | null
+  promptPrice: number | null
+  completionPrice: number | null
+}
+
 // ---- Dictation (push-to-talk voice typing) ----
 
 export type HotkeyMode = 'hold' | 'toggle'

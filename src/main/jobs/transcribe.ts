@@ -6,7 +6,7 @@ import type { ArtifactStatus, JobKind, Meeting, TranscriptFile, TranscriptSegmen
 import { getMeeting, writeMeeting, meetingFolder } from '../meetings'
 import { getSettings } from '../settings'
 import { toMono16kWav, mixToMono16kWav } from '../audio/ffmpeg'
-import { transcribeAudio, diarizeAudio, denoiseAudio } from '../ml-manager'
+import { transcribeAudio, diarizeAudio, denoiseAudio, isShuttingDown } from '../ml-manager'
 import {
   assignSpeaker,
   groupTaggedWords,
@@ -19,10 +19,24 @@ import { broadcast } from '../broadcast'
 import { log } from '../logger'
 import { mt } from '../i18n'
 
+/** Jobs queued or running, keyed by jobKey — a second click on the same job is a no-op. */
 const inFlight = new Set<string>()
 
 function jobKey(id: string, diarize: boolean): string {
   return `${id}:${diarize}`
+}
+
+// ML jobs run ONE AT A TIME. Starting many at once (e.g. clicking "Transcribe" on a dozen
+// recordings) used to send them all to the single worker in parallel: every request loaded its whole
+// audio into memory and fought for the GPU, the worker died, and every job then failed or hung. Jobs
+// for the same meeting also shared the `_asr16.wav` temp file. A simple promise chain serializes
+// them; waiting jobs show "queued".
+let mlQueue: Promise<void> = Promise.resolve()
+
+function enqueue(fn: () => Promise<void>): Promise<void> {
+  const run = mlQueue.then(fn, fn)
+  mlQueue = run.catch(() => {})
+  return run
 }
 
 function progress(
@@ -35,15 +49,40 @@ function progress(
   broadcast(IPC.jobProgressEvent, { meetingId, kind, status, message, percent })
 }
 
+// meeting.json is read-modify-written; the "queued" mark of one job can land while another job of
+// the same meeting is writing its result. Serialize this module's updates per meeting so neither
+// update is lost (a lost "done" would leave the meeting looking busy).
+const meetingLocks = new Map<string, Promise<void>>()
+
+function withMeetingLock<T>(meetingId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = meetingLocks.get(meetingId) ?? Promise.resolve()
+  const run = prev.then(fn, fn)
+  const tail = run.then(
+    () => {},
+    () => {}
+  )
+  meetingLocks.set(meetingId, tail)
+  void tail.then(() => {
+    if (meetingLocks.get(meetingId) === tail) meetingLocks.delete(meetingId)
+  })
+  return run
+}
+
+type ArtifactPatch = Partial<Meeting['artifacts']['transcript']>
+
 async function setArtifact(
   meetingId: string,
   kind: 'transcript' | 'diarizedTranscript',
-  patch: Partial<Meeting['artifacts']['transcript']>
+  patch: ArtifactPatch | ((current: Meeting['artifacts']['transcript']) => ArtifactPatch | null)
 ): Promise<void> {
-  const meeting = await getMeeting(meetingId)
-  if (!meeting) return
-  meeting.artifacts[kind] = { ...meeting.artifacts[kind], ...patch }
-  await writeMeeting(meeting)
+  await withMeetingLock(meetingId, async () => {
+    const meeting = await getMeeting(meetingId)
+    if (!meeting) return
+    const p = typeof patch === 'function' ? patch(meeting.artifacts[kind]) : patch
+    if (!p) return
+    meeting.artifacts[kind] = { ...meeting.artifacts[kind], ...p }
+    await writeMeeting(meeting)
+  })
   broadcast(IPC.meetingsChangedEvent)
 }
 
@@ -56,19 +95,21 @@ function defaultLabel(speaker: string): string {
 }
 
 async function ensureSpeakerLabels(meetingId: string, speakers: string[]): Promise<void> {
-  const meeting = await getMeeting(meetingId)
-  if (!meeting) return
-  let changed = false
-  for (const s of speakers) {
-    if (!meeting.speakers[s]) {
-      meeting.speakers[s] = defaultLabel(s)
-      changed = true
+  await withMeetingLock(meetingId, async () => {
+    const meeting = await getMeeting(meetingId)
+    if (!meeting) return
+    let changed = false
+    for (const s of speakers) {
+      if (!meeting.speakers[s]) {
+        meeting.speakers[s] = defaultLabel(s)
+        changed = true
+      }
     }
-  }
-  if (changed) await writeMeeting(meeting)
+    if (changed) await writeMeeting(meeting)
+  })
 }
 
-/** Run transcription (and optional diarization) for one meeting. */
+/** Queue transcription (and optional diarization) for one meeting; resolves when it has finished. */
 export async function runTranscription(
   meetingId: string,
   diarize: boolean,
@@ -77,7 +118,29 @@ export async function runTranscription(
   const key = jobKey(meetingId, diarize)
   if (inFlight.has(key)) return
   inFlight.add(key)
+  const kind = diarize ? 'diarizedTranscript' : 'transcript'
+  try {
+    try {
+      // An existing result stays visible (and usable for Notes) while a re-run waits its turn — the
+      // live "queued" job event is what disables the button. Otherwise persist "queued".
+      await setArtifact(meetingId, kind, (cur) =>
+        cur.status === 'done' ? null : { status: 'queued', error: null }
+      )
+    } catch (e) {
+      log('warn', `could not mark ${meetingId} as queued:`, e instanceof Error ? e.message : String(e))
+    }
+    progress(meetingId, kind, 'queued', mt('job.queued'))
+    await enqueue(() => transcribeNow(meetingId, diarize, numSpeakers))
+  } finally {
+    inFlight.delete(key)
+  }
+}
 
+async function transcribeNow(
+  meetingId: string,
+  diarize: boolean,
+  numSpeakers?: number
+): Promise<void> {
   const kind: JobKind = diarize ? 'diarizedTranscript' : 'transcript'
   const artifactKey = diarize ? 'diarizedTranscript' : 'transcript'
   const folder = meetingFolder(meetingId)
@@ -209,11 +272,19 @@ export async function runTranscription(
     progress(meetingId, kind, 'done', mt('job.done'))
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
+    if (isShuttingDown()) {
+      // The app is quitting and killed the engine under this job. Leave the status as it is: the next
+      // start's recovery restores the previous result or marks it "interrupted" (localized).
+      log('info', `transcription (${kind}) for ${meetingId} interrupted by app quit`)
+      return
+    }
     log('error', `transcription (${kind}) failed for ${meetingId}:`, message)
-    await setArtifact(meetingId, artifactKey, { status: 'error', error: message })
+    // Never let a failed status write leave the job looking "running" forever.
+    await setArtifact(meetingId, artifactKey, { status: 'error', error: message }).catch((err) =>
+      log('error', `could not record failure for ${meetingId}:`, String(err))
+    )
     progress(meetingId, kind, 'error', message)
   } finally {
     for (const t of temps) await rm(t, { force: true }).catch(() => {})
-    inFlight.delete(key)
   }
 }

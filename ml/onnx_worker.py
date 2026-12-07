@@ -76,6 +76,10 @@ _device = "cuda" if WANT_GPU else "cpu"
 
 _asr = None
 _asr_lock = threading.Lock()
+# One inference at a time. Concurrent requests (a long meeting + a dictation, or several meetings)
+# otherwise run model.recognize in parallel threads and fight for GPU memory -> OOM / worker crash.
+# Held per CHUNK, not per file, so a short dictation only waits for the current chunk to finish.
+_infer_lock = threading.Lock()
 _asr_error: Optional[str] = None
 
 
@@ -206,16 +210,18 @@ def _transcribe_stream(model, audio_path: str):
     to drive a real percentage bar (CPU transcription is slow enough to warrant one)."""
     try:
         try:
+            # Only read the header here; each chunk is read on demand below. Reading the whole file
+            # up front held e.g. 880 MB in memory for a 7-hour recording (per concurrent request).
             with wave.open(audio_path, "rb") as w:
                 sr = w.getframerate()
                 nframes = w.getnframes()
                 nchan = w.getnchannels()
                 sampwidth = w.getsampwidth()
-                raw = w.readframes(nframes)
         except Exception as e:  # noqa: BLE001 — not a readable PCM WAV; let the model try the path
             logging.warning("wav read failed (%s); single-pass", e)
             try:
-                r = model.recognize(audio_path)
+                with _infer_lock:
+                    r = model.recognize(audio_path)
                 words = _reconstruct_words(r, 0.0)
                 yield json.dumps({"type": "progress", "value": 1.0}) + "\n"
                 yield json.dumps(
@@ -228,10 +234,10 @@ def _transcribe_stream(model, audio_path: str):
 
         # Chunk long audio so the O(n^2) Conformer encoder fits in memory. onnx-asr has no
         # back-to-back-call crash (unlike NeMo), so a simple per-chunk recognize loop is safe.
-        bytes_per_frame = nchan * sampwidth
         frames_per_chunk = int(ASR_CHUNK_SECONDS * sr)
         n_chunks = max(1, math.ceil(nframes / float(frames_per_chunk)))
         all_text, all_words = [], []
+        failed, last_err = 0, ""
         for i in range(n_chunks):
             a = i * frames_per_chunk
             b = min((i + 1) * frames_per_chunk, nframes)
@@ -240,13 +246,18 @@ def _transcribe_stream(model, audio_path: str):
             tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
             tmp.close()
             try:
+                with wave.open(audio_path, "rb") as src:
+                    src.setpos(a)
+                    frames = src.readframes(b - a)
                 with wave.open(tmp.name, "wb") as out:
                     out.setnchannels(nchan)
                     out.setsampwidth(sampwidth)
                     out.setframerate(sr)
-                    out.writeframes(raw[a * bytes_per_frame : b * bytes_per_frame])
+                    out.writeframes(frames)
+                del frames
                 print(f"[transcribe] chunk {i + 1}/{n_chunks}", flush=True)
-                r = model.recognize(tmp.name)
+                with _infer_lock:
+                    r = model.recognize(tmp.name)
                 text = getattr(r, "text", "") or ""
                 if text:
                     all_text.append(text)
@@ -256,13 +267,21 @@ def _transcribe_stream(model, audio_path: str):
                 del r
                 gc.collect()
             except Exception as e:  # noqa: BLE001
-                logging.warning("transcribe chunk %d failed: %s", i + 1, e)
+                failed += 1
+                last_err = str(e)
+                logging.warning("transcribe chunk %d/%d failed: %s", i + 1, n_chunks, e)
             finally:
                 try:
                     os.remove(tmp.name)
                 except OSError:
                     pass
             yield json.dumps({"type": "progress", "value": round((i + 1) / n_chunks, 4)}) + "\n"
+        if failed and failed >= n_chunks:
+            # Nothing was recognized at all — report it instead of a silently empty transcript.
+            yield json.dumps({"type": "error", "message": f"recognition failed for all {n_chunks} chunks: {last_err}"}) + "\n"
+            return
+        if failed:
+            logging.warning("transcribe: %d of %d chunks failed (partial transcript)", failed, n_chunks)
         yield json.dumps(
             {"type": "result", "data": {"text": " ".join(all_text), "words": all_words, "segments": _to_segments(all_words)}}
         ) + "\n"
@@ -271,13 +290,43 @@ def _transcribe_stream(model, audio_path: str):
         yield json.dumps({"type": "error", "message": str(e)}) + "\n"
 
 
+HEARTBEAT_SECONDS = 15
+
+
+def _transcribe_when_loaded(audio_path: str):
+    """Start the response immediately and send {"type":"ping"} heartbeats while the model is still
+    loading (the first run downloads ~2.5 GB). Before, get_asr() ran before any response byte, so a
+    slow download looked exactly like a hung worker to the client and got it killed."""
+    model = _asr
+    if model is None:
+        box: dict = {}
+
+        def load():
+            try:
+                box["m"] = get_asr()
+            except Exception as e:  # noqa: BLE001
+                box["e"] = e
+
+        t = threading.Thread(target=load, daemon=True)
+        t.start()
+        while True:
+            t.join(HEARTBEAT_SECONDS)
+            if not t.is_alive():
+                break
+            yield json.dumps({"type": "ping"}) + "\n"
+        if "e" in box:
+            yield json.dumps({"type": "error", "message": f"ASR model failed to load: {box['e']}"}) + "\n"
+            return
+        model = box["m"]
+    yield from _transcribe_stream(model, audio_path)
+
+
 @app.post("/transcribe")
 def transcribe(req: TranscribeReq):
     if not os.path.exists(req.audio_path):
         raise HTTPException(status_code=400, detail=f"audio not found: {req.audio_path}")
-    model = get_asr()
     return StreamingResponse(
-        _transcribe_stream(model, req.audio_path), media_type="application/x-ndjson"
+        _transcribe_when_loaded(req.audio_path), media_type="application/x-ndjson"
     )
 
 

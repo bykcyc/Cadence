@@ -149,7 +149,13 @@ def _diarize_stream(pipe, audio_path: str, kwargs: dict) -> Iterator[str]:
     threading.Thread(target=run, daemon=True).start()
     last = 0.0
     while True:
-        val = q.get()
+        try:
+            val = q.get(timeout=15)
+        except queue.Empty:
+            # Some pyannote steps (clustering) report nothing for minutes on long audio — send a
+            # heartbeat so the client can tell "busy" from "hung".
+            yield json.dumps({"type": "ping"}) + "\n"
+            continue
         if val is None:
             break
         if val > last:  # monotonic — never let the bar jump backwards

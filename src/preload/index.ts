@@ -6,6 +6,7 @@ import type {
   DictationState,
   JobProgress,
   LevelUpdate,
+  LlmModelInfo,
   Meeting,
   MlState,
   RecorderEvent,
@@ -77,7 +78,7 @@ const api = {
     openExternal: (url: string): Promise<void> => ipcRenderer.invoke(IPC.openExternal, url)
   },
   llm: {
-    getModels: (apiKey: string): Promise<{ models?: string[]; error?: string }> =>
+    getModels: (apiKey: string): Promise<{ models?: LlmModelInfo[]; error?: string }> =>
       ipcRenderer.invoke(IPC.llmGetModels, apiKey)
   },
   // Live audio levels during recording / mic test (main -> renderer).
