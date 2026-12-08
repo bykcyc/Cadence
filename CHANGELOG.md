@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marked with the list they were built from. An engine without a working install, or built from
   another list, is rebuilt from scratch at its next use; a working engine from an earlier version
   without the mark is kept as it is. nemo_toolkit is no longer installed.
+- **uv ships with the app.** The installer and the portable build carry uv 0.12.12, checked by its
+  SHA-256 before use, to build the local engines; the app no longer downloads and runs uv's install
+  script from the internet.
 - Autostart of the portable build points to the portable exe, not to its temporary unpacked copy.
 - The notes prompt gets the date in the language of the app (it was always Russian).
 - The model shown next to Notes is the one notes will be made with.

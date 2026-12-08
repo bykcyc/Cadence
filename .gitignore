@@ -13,6 +13,8 @@ ml/_*
 .env.local
 # Recordings are user data, never commit
 Records/
+# Pinned uv for the installer, fetched at build time (scripts/fetch-uv.mjs)
+resources/uv.exe
 # Misc
 *.tsbuildinfo
 tmp/

@@ -27,6 +27,10 @@ extraResources:
   # ffmpeg as a plain resource (resources/ffmpeg.exe) — reliable in installer + portable.
   - from: node_modules/ffmpeg-static/ffmpeg.exe
     to: ffmpeg.exe
+  # uv, pinned and checked by SHA-256 (scripts/fetch-uv.mjs puts it in resources/ before a build):
+  # it builds the Python engines, so no installer script is downloaded at run time.
+  - from: resources/uv.exe
+    to: uv.exe
   # Local ML worker (NOT the multi-GB venv — created on first run via uv).
   - from: ml
     to: ml

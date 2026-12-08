@@ -14,8 +14,8 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:win": "electron-vite build && electron-builder --win",
-    "pack:dir": "electron-vite build && electron-builder --win --dir"
+    "build:win": "node scripts/fetch-uv.mjs && electron-vite build && electron-builder --win",
+    "pack:dir": "node scripts/fetch-uv.mjs && electron-vite build && electron-builder --win --dir"
   },
   "dependencies": {
     "@electron-toolkit/utils": "^4.0.0",

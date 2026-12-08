@@ -15,6 +15,8 @@ import { mt } from './i18n'
 import { OutputTail, joinTail } from './tail'
 import { constraintsDigest, judgeVenv, readStamp, writeStamp, type EnvSet, type EnvStamp, type VenvCheck } from './venv-stamp'
 import { IdleStop } from './idle-stop'
+import { resourcePath } from './resources'
+import { pinnedUvProblem } from './uv-pin'
 
 const PYTORCH_INDEX = 'https://download.pytorch.org/whl/cu124'
 
@@ -261,43 +263,34 @@ function canRun(cmd: string): Promise<boolean> {
 
 let uvPromise: Promise<string> | null = null
 
-/** Returns a usable `uv` command, installing it via the official standalone installer
- *  (no admin needed) if it isn't already on PATH. Lets the app set up the ML env on a
- *  fresh machine that doesn't have uv. One search or install at a time: the read-aloud prewarm at
- *  launch and a first transcription must not both run the installer. */
-function ensureUv(silent = false): Promise<string> {
+/** Returns the `uv` command that builds the Python engines. An installed build uses the uv shipped
+ *  with it (resources/uv.exe), checked against its pinned SHA-256 first: no installer script is
+ *  downloaded and run. A development run uses the uv of the machine. One search at a time. */
+function ensureUv(_silent = false): Promise<string> {
   if (uvCmd) return Promise.resolve(uvCmd)
   if (!uvPromise) {
-    uvPromise = findOrInstallUv(silent)
+    uvPromise = findUv()
     uvPromise.catch(() => {
-      uvPromise = null // a later call tries again (a network error)
+      uvPromise = null
     })
   }
   return uvPromise
 }
 
-async function findOrInstallUv(silent: boolean): Promise<string> {
+async function findUv(): Promise<string> {
+  if (app.isPackaged) {
+    const bundled = resourcePath('uv.exe')
+    const problem = await pinnedUvProblem(bundled)
+    if (problem) {
+      log('error', `ml: ${problem}: ${bundled}`)
+      throw new Error(problem)
+    }
+    return (uvCmd = bundled)
+  }
   if (await canRun('uv')) return (uvCmd = 'uv')
   const local = join(app.getPath('home'), '.local', 'bin', 'uv.exe')
   if (existsSync(local)) return (uvCmd = local)
-  // `silent` = called from the lightweight TTS path; don't touch the heavy ML engine banner.
-  if (!silent) setState({ status: 'setup', message: mt('ml.installUv'), progress: 0.02 })
-  await run(
-    'powershell',
-    [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      'irm https://astral.sh/uv/install.ps1 | iex'
-    ],
-    (l) => {
-      if (!silent) setState({ message: l.slice(0, 120) })
-    }
-  )
-  if (existsSync(local)) return (uvCmd = local)
-  if (await canRun('uv')) return (uvCmd = 'uv')
-  throw new Error('uv installation failed')
+  throw new Error('uv not found: a development run needs uv installed (https://docs.astral.sh/uv/)')
 }
 
 function ttsVenvDir(): string {
