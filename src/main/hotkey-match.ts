@@ -75,6 +75,9 @@ export type HotkeyAction =
   /** Only for main.log. All keys of `kind` are down, but `keys` are held too (pressed lately), so it
    *  does not fire. */
   | { type: 'blocked'; kind: string; keys: number[] }
+  /** Only for main.log. A modifier-only toggle chord was down (armed) when `key` went down too: it
+   *  is some other shortcut (Win+Ctrl+Left), so it does not fire when released. */
+  | { type: 'dropped'; kind: string; key: number }
 
 export interface ResolverOptions {
   /** How long after a chord fires a longer chord may still take the press over. */
@@ -244,6 +247,7 @@ export class ChordResolver {
     if (c.state === 'armed') {
       // A modifier-only chord with another key is some other shortcut: it will not fire.
       this.current = null
+      out.push({ type: 'dropped', kind: c.b.kind, key: code })
       return out
     }
     if (

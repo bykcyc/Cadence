@@ -4,6 +4,24 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-08
+
+### Fixed
+- **A key with no key code no longer breaks a held Ctrl+Win.** Some programs send such a key (for
+  example to keep the Start menu shut when Win is released); while Ctrl+Win was held it counted as
+  "another key", the press was taken for another shortcut and did not fire.
+- **The empty-transcript hint no longer names Parakeet v3 and the GPU** whatever the chosen model;
+  it says speech is recognized locally on this computer. The speaker-detection warm-up no longer
+  logs a misleading "check the HF token and the license" warning before the model is downloaded.
+
+### Added
+- **main.log tells why a hotkey press did nothing.** A stop press of a first dictation right after
+  the app started was seen to do nothing, twice, with no line in main.log. Now main.log says when
+  the app's main thread was busy for over a second (hotkeys wait then), when a key event reached
+  the app late, when another key broke a held Ctrl+Win, and, for a two-modifier chord, the recent
+  modifier presses whenever they are more than the one press that fired (modifier keys by name,
+  other keys only counted, never which).
+
 ## [0.4.5] - 2026-12-08
 
 ### Fixed

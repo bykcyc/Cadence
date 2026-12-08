@@ -265,7 +265,8 @@ describe('ChordResolver: chords of modifiers only (Ctrl+Win)', () => {
       ...r.keyup(Ctrl),
       ...r.keyup(Meta)
     ]
-    expect(acts).toEqual([])
+    // Only a line for main.log: Left broke the chord, nothing starts.
+    expect(acts).toEqual([{ type: 'dropped', kind: 'polish', key: Left }])
   })
 
   it('toggle mode: a clean press after a desktop switch fires again', () => {

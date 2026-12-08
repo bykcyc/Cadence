@@ -1,4 +1,5 @@
 import { powerMonitor } from 'electron'
+import { uptime } from 'node:os'
 import { uIOhook, UiohookKey } from 'uiohook-napi'
 import type { HotkeyBinding, HotkeyMode } from '@shared/types'
 import { isModifierKey } from '@shared/hotkey-chords'
@@ -97,30 +98,74 @@ function keysText(keys: number[]): string {
   return [...mods, ...(others ? [others === 1 ? 'another key' : `${others} other keys`] : [])].join(' + ')
 }
 
-// The last modifier presses and releases the hook saw (other keys counted, never named): when a
-// press of a modifier chord does not fire, main.log can show whether the hook saw it.
+// The modifier presses and releases the hook saw since the last chord that fired and the last
+// other key (other keys only counted, never named; '?' is a key with no key code): when a press of
+// a modifier chord does not fire, main.log can show whether the hook saw it.
 const TRAIL_MAX = 24
 const trail: string[] = []
 let trailOthers = 0
 
-function noteKey(code: number, down: boolean): void {
-  if (!isModifierKey(code)) {
-    if (down) trailOthers++
-    return
-  }
+function pushTrail(item: string): void {
   if (trailOthers) trail.push(`+${trailOthers} key(s)`)
   trailOthers = 0
-  trail.push(`${keycodeLabel(code)}${down ? '↓' : '↑'}`)
+  trail.push(item)
   if (trail.length > TRAIL_MAX) trail.splice(0, trail.length - TRAIL_MAX)
 }
 
-/** A chord of two or more modifiers (Ctrl+Win) whose every modifier went down at least twice since
- *  the last chord that fired: most likely an earlier press of it did not fire, so the trail goes to
- *  main.log. One modifier alone (Ctrl of Ctrl+Space) goes down all day for copy and paste. */
-function missedPresses(kind: string): boolean {
+function noteKey(code: number, down: boolean): void {
+  if (code === 0) {
+    if (down) pushTrail('?')
+    return
+  }
+  if (!isModifierKey(code)) {
+    // Typing starts the trail over: Ctrl of copy and paste is no press of a chord.
+    if (down) {
+      trail.length = 0
+      trailOthers++
+    }
+    return
+  }
+  pushTrail(`${keycodeLabel(code)}${down ? '↓' : '↑'}`)
+}
+
+/** A chord of two or more modifiers (Ctrl+Win) fires, and the trail holds more than this one press
+ *  of them: an earlier press went unseen or did not fire, or a key-up was missed. Then the trail
+ *  goes to main.log. A chord with one modifier (Ctrl+Space) is left out. */
+function pressesUnclear(kind: string): boolean {
   const mods = bindingMods.get(kind) ?? []
   if (mods.length < 2) return false
-  return mods.every((k) => trail.filter((t) => t === `${keycodeLabel(k)}↓`).length >= 2)
+  const names = new Set(mods.map(keycodeLabel))
+  let downs = 0
+  let ups = 0
+  for (const t of trail) {
+    const name = t.slice(0, -1)
+    if (!names.has(name)) continue
+    if (t.endsWith('↓')) downs++
+    else if (t.endsWith('↑')) ups++
+  }
+  return downs > mods.length || ups > downs
+}
+
+// ---- how late key events arrive ----
+// The hook thread takes each key event at once, but the app handles it on the main thread: while
+// that thread is busy, a press waits (and a hotkey "does not react"). Windows stamps every event
+// (ms since boot, 32 bits); the smallest gap to our clock is the baseline, more than LATE_MS above
+// it is a late event.
+const LATE_MS = 500
+const LATE_LOG_EVERY_MS = 10_000
+let lateBase = Number.POSITIVE_INFINITY
+let lateLoggedAt = 0
+
+function noteLate(time: unknown): void {
+  if (typeof time !== 'number' || !Number.isFinite(time) || time <= 0) return
+  const gap = (Math.round(uptime() * 1000) - time) | 0 // both wrap at 2^32 ms
+  if (gap < lateBase) lateBase = gap
+  const late = gap - lateBase
+  if (late < LATE_MS) return
+  const now = Date.now()
+  if (now - lateLoggedAt < LATE_LOG_EVERY_MS) return
+  lateLoggedAt = now
+  log('warn', `hotkeys: a key event reached the app ${(late / 1000).toFixed(1)} s late (the main thread was busy)`)
 }
 
 function trailText(): string {
@@ -136,7 +181,7 @@ function dispatch(actions: HotkeyAction[]): void {
   for (const a of actions) {
     try {
       if (a.type === 'activate') {
-        log('info', 'hotkey activate:', a.kind, `(${labels.get(a.kind) ?? '?'})${missedPresses(a.kind) ? `; keys since the last one: ${trailText()}` : ''}`)
+        log('info', 'hotkey activate:', a.kind, `(${labels.get(a.kind) ?? '?'})${pressesUnclear(a.kind) ? `; keys since the last one: ${trailText()}` : ''}`)
         trail.length = 0
         trailOthers = 0
         handlers.onActivate(a.kind, a.mode, a.tentative)
@@ -150,6 +195,12 @@ function dispatch(actions: HotkeyAction[]): void {
           'info',
           `hotkey ${a.kind} (${labels.get(a.kind) ?? '?'}): ${keysText(a.keys)} still counted as held, silent for ` +
             `${(a.ageMs / 1000).toFixed(1)} s (key-up missed): forgotten, the press goes on; keys lately: ${trailText()}`
+        )
+      } else if (a.type === 'dropped') {
+        log(
+          'info',
+          `hotkey ${a.kind} (${labels.get(a.kind) ?? '?'}) not fired: ${keysText([a.key])} went down while it was held ` +
+            `(another shortcut); keys lately: ${trailText()}`
         )
       } else if (a.type === 'blocked') {
         log(
@@ -172,8 +223,12 @@ function cancelCapture(): void {
   cb?.(null)
 }
 
-function onKeydown(e: { keycode: number }): void {
+function onKeydown(e: { keycode: number; time?: number }): void {
+  noteLate(e.time)
   if (!held.has(e.keycode)) noteKey(e.keycode, true) // not auto-repeat
+  // A key with no key code (one a program sends, e.g. to keep the Start menu shut) is no key of any
+  // hotkey: it must not break a chord that is held, or be captured as one.
+  if (e.keycode === 0) return
   held.add(e.keycode)
   if (captureCb) {
     // Esc cancels the capture (it is never recorded as a hotkey), even when the window is not
@@ -189,7 +244,9 @@ function onKeydown(e: { keycode: number }): void {
   dispatch(resolver.keydown(e.keycode, Date.now()))
 }
 
-function onKeyup(e: { keycode: number }): void {
+function onKeyup(e: { keycode: number; time?: number }): void {
+  noteLate(e.time)
+  if (e.keycode === 0) return
   noteKey(e.keycode, false)
   held.delete(e.keycode)
   if (captureCb) {

@@ -42,6 +42,7 @@ import {
 import { registerTts } from './tts'
 import { ensureTtsPython } from './ml-manager'
 import { destroyOverlay } from './overlay'
+import { startStallWatch } from './stall-watch'
 import { initLogger, log } from './logger'
 import { quitPromptKeys } from './quit-prompt'
 
@@ -274,6 +275,7 @@ if (!gotLock) {
       } catch {
         // no log file: the app works on without one
       }
+      startStallWatch()
       // Without settings nothing works. A settings.json that cannot be read is put aside and the
       // app starts from the defaults (told below); any other failure ends the start (failStartup).
       initSettings()

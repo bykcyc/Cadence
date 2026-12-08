@@ -2,22 +2,29 @@ import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 
 // The key hook, recorded instead of installed: start/stop calls and the registered listeners.
 const hook = vi.hoisted(() => {
-  const listeners: Record<string, Array<(e: { keycode: number }) => void>> = {}
+  type KeyEvent = { keycode: number; time?: number }
+  const listeners: Record<string, Array<(e: KeyEvent) => void>> = {}
   return {
     listeners,
     start: vi.fn(),
     stop: vi.fn(),
-    on: vi.fn((event: string, fn: (e: { keycode: number }) => void) => {
+    on: vi.fn((event: string, fn: (e: KeyEvent) => void) => {
       ;(listeners[event] ??= []).push(fn)
     }),
-    press(keycode: number) {
-      for (const fn of listeners.keydown ?? []) fn({ keycode })
+    press(keycode: number, time?: number) {
+      for (const fn of listeners.keydown ?? []) fn({ keycode, time })
     },
-    release(keycode: number) {
-      for (const fn of listeners.keyup ?? []) fn({ keycode })
+    release(keycode: number, time?: number) {
+      for (const fn of listeners.keyup ?? []) fn({ keycode, time })
     }
   }
 })
+// The system clock the key events are compared with (os.uptime, in seconds).
+const clock = vi.hoisted(() => ({ uptimeSec: 1_000 }))
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  uptime: () => clock.uptimeSec
+}))
 
 vi.mock('uiohook-napi', () => ({
   uIOhook: { start: hook.start, stop: hook.stop, on: hook.on },
@@ -140,5 +147,93 @@ describe('heldKeycodes()', () => {
     expect(hk.heldKeycodes()).toEqual([])
     hk.setBindings([{ kind: 'plain', binding }])
     expect(hk.heldKeycodes()).toEqual([]) // its key-up may have been missed while off
+  })
+})
+
+describe('main.log lines about presses of Ctrl+Win', () => {
+  const META = 3675
+  const LEFT = 0xe04b
+  const polish = { keys: [CTRL, META], mode: 'toggle' as const, label: 'Ctrl + Win' }
+
+  async function logged(): Promise<string[]> {
+    const { log } = await import('./logger')
+    return vi.mocked(log).mock.calls.map((c) => c.slice(1).join(' '))
+  }
+
+  async function on(): Promise<void> {
+    const { log } = await import('./logger')
+    vi.mocked(log).mockClear()
+    hk.startHotkeys(handlers)
+    hk.setBindings([{ kind: 'polish', binding: polish }])
+    handlers.onActivate.mockClear()
+  }
+
+  it('a key with no key code (sent by some program) does not break a held Ctrl+Win', async () => {
+    await on()
+    hook.press(CTRL)
+    hook.press(META)
+    hook.press(0)
+    hook.release(0)
+    hook.release(META)
+    hook.release(CTRL)
+    expect(handlers.onActivate).toHaveBeenCalledWith('polish', 'toggle', false)
+  })
+
+  it('says so when another key broke a held Ctrl+Win, without naming the key', async () => {
+    await on()
+    hook.press(CTRL)
+    hook.press(META)
+    hook.press(LEFT)
+    hook.release(LEFT)
+    hook.release(META)
+    hook.release(CTRL)
+    expect(handlers.onActivate).not.toHaveBeenCalled()
+    const line = (await logged()).find((l) => l.includes('not fired'))
+    expect(line).toContain('another key went down while it was held')
+  })
+
+  it('a clean press logs no trail, a press after one that was only partly seen does', async () => {
+    await on()
+    for (const k of [CTRL, META]) hook.press(k)
+    hook.release(META)
+    hook.release(CTRL)
+    expect((await logged()).filter((l) => l.includes('keys since the last one'))).toEqual([])
+    // Win of the next press never reached the hook: only Ctrl went down and up.
+    hook.press(CTRL)
+    hook.release(CTRL)
+    hook.press(CTRL)
+    hook.press(META)
+    hook.release(META)
+    hook.release(CTRL)
+    expect(handlers.onActivate).toHaveBeenCalledTimes(2)
+    const trail = (await logged()).filter((l) => l.includes('keys since the last one'))
+    expect(trail).toEqual(['hotkey activate: polish (Ctrl + Win); keys since the last one: Ctrl↑ Ctrl↓ Ctrl↑ Ctrl↓ Win↓ Win↑'])
+  })
+
+  it('typing in between is no unclear press (Ctrl of copy and paste)', async () => {
+    await on()
+    hook.press(CTRL)
+    hook.press(46) // C
+    hook.release(46)
+    hook.release(CTRL)
+    hook.press(CTRL)
+    hook.press(META)
+    hook.release(META)
+    hook.release(CTRL)
+    expect(handlers.onActivate).toHaveBeenCalledTimes(1)
+    expect((await logged()).filter((l) => l.includes('keys since the last one'))).toEqual([])
+  })
+
+  it('logs a key event that reaches the app late, once per 10 s', async () => {
+    await on()
+    clock.uptimeSec = 5_000
+    hook.press(CTRL, 5_000_000 - 5) // on time: the baseline
+    hook.release(CTRL, 5_000_000 - 3)
+    expect((await logged()).filter((l) => l.includes('late'))).toEqual([])
+    hook.press(CTRL, 5_000_000 - 3_200) // taken 3.2 s ago
+    hook.release(CTRL, 5_000_000 - 3_100)
+    expect((await logged()).filter((l) => l.includes('late'))).toEqual([
+      'hotkeys: a key event reached the app 3.2 s late (the main thread was busy)'
+    ])
   })
 })
