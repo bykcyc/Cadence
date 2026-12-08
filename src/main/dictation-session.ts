@@ -77,9 +77,10 @@ export function recognizedSoFar(texts: Map<number, string>, last: number): { tex
 
 /** i18n key of the line under the overlay icon while a dictation records or is recognized, or null
  *  for none: that the speech model is still loading (a cold start) comes first, then that the
- *  default microphone is recorded because the selected one did not open. */
-export function sessionCaptionKey(modelLoading: boolean, micFallback: boolean): string | null {
-  if (modelLoading) return 'dictation.modelLoading'
+ *  default microphone is recorded because the selected one did not open. While it records, the
+ *  loading line also says to speak: the audio is kept from the press, nobody has to wait. */
+export function sessionCaptionKey(modelLoading: boolean, micFallback: boolean, recording = false): string | null {
+  if (modelLoading) return recording ? 'dictation.modelLoadingSpeak' : 'dictation.modelLoading'
   return micFallback ? 'dictation.capDefaultMic' : null
 }
 

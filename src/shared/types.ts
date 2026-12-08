@@ -260,6 +260,10 @@ export interface DictationState {
   /** One short line under the overlay icon, already translated: for example that the speech model
    *  is still loading after a cold start (the audio is kept and recognized once it is ready). */
   caption?: string
+  /** The speech model of this dictation: 'loading' after a cold start (the audio is recorded all the
+   *  same and recognized once the model is up), 'ready' for a moment right after it loaded while
+   *  the user still speaks. The overlay draws a spinning ring, then a short green flash. */
+  model?: 'loading' | 'ready'
 }
 
 /** main -> recorder renderer: start the dictation capture of session `sessionId`. */

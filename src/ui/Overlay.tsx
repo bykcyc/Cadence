@@ -45,6 +45,10 @@ export default function Overlay(): ReactNode {
 
   const visible = state.phase !== 'idle'
   const recording = state.phase === 'recording'
+  // After a cold start: a ring spins while the speech model loads (the audio is recorded all the
+  // same, so the bars inside keep reacting to the voice), then flashes green once it is up.
+  const modelLoading = recording && state.model === 'loading'
+  const modelReady = recording && state.model === 'ready'
   // One short line under the icon: the countdown of the last 30 s before the recording stops by
   // itself, otherwise a note from main (that the speech model is still loading, that the default
   // microphone is recorded instead of the selected one, or the reason of an error such as "DeepSeek:
@@ -74,14 +78,41 @@ export default function Overlay(): ReactNode {
             <div className="relative flex h-14 w-14 items-center justify-center rounded-full bg-neutral-900/90 text-white shadow-2xl ring-1 ring-white/10 backdrop-blur-xl">
               {recording ? <LevelBars level={level} /> : <StatusIcon phase={state.phase} />}
             </div>
+            {modelLoading && (
+              <svg className="absolute h-[68px] w-[68px] animate-spin text-amber-300" viewBox="0 0 68 68" aria-hidden>
+                <circle cx="34" cy="34" r="32" fill="none" stroke="currentColor" strokeOpacity="0.18" strokeWidth="3" />
+                <circle
+                  cx="34"
+                  cy="34"
+                  r="32"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeDasharray="56 145"
+                />
+              </svg>
+            )}
+            {modelReady && (
+              <motion.span
+                className="absolute h-[68px] w-[68px] rounded-full border-[3px] border-emerald-400"
+                initial={{ scale: 1, opacity: 1 }}
+                animate={{ scale: 1.35, opacity: 0 }}
+                transition={{ duration: 1.1, ease: 'easeOut' }}
+              />
+            )}
             {caption && (
               <span
-                className={`absolute left-1/2 top-full mt-1.5 max-w-[192px] -translate-x-1/2 truncate rounded-full bg-neutral-900/90 px-2 py-0.5 text-[11px] font-medium leading-4 shadow-lg ring-1 ring-white/10 ${
+                className={`absolute left-1/2 top-full ${modelLoading || modelReady ? 'mt-2.5' : 'mt-1.5'} max-w-[192px] -translate-x-1/2 truncate rounded-full bg-neutral-900/90 px-2 py-0.5 text-[11px] font-medium leading-4 shadow-lg ring-1 ring-white/10 ${
                   countdown
                     ? 'tabular-nums text-amber-300'
                     : state.phase === 'error'
                       ? 'text-red-300'
-                      : 'text-neutral-200'
+                      : modelReady
+                        ? 'text-emerald-300'
+                        : modelLoading
+                          ? 'text-amber-200'
+                          : 'text-neutral-200'
                 }`}
               >
                 {caption}

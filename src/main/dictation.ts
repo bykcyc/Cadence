@@ -74,6 +74,8 @@ const TENTATIVE_OVERLAY_DELAY_MS = 250
 const MIC_ERROR_HOLD_MS = 1_000
 const DONE_SHOW_MS = 900
 const ERROR_SHOW_MS = 2_600
+// After a cold start the overlay shows this long that the speech model has just loaded.
+const MODEL_READY_SHOW_MS = 1_500
 // An error with a reason under the icon ("DeepSeek: no balance") stays long enough to be read.
 const ERROR_CAPTION_SHOW_MS = 5_000
 // The same notice again within this time is not shown twice.
@@ -145,6 +147,7 @@ interface Session {
   revealTimer?: NodeJS.Timeout
   lastSegmentTimer?: NodeJS.Timeout
   modelPoll?: NodeJS.Timeout
+  modelReadyTimer?: NodeJS.Timeout
 }
 
 let session: Session | null = null
@@ -193,7 +196,7 @@ function secondsSince(t: number): string {
 
 /** The line under the overlay icon while `s` records or is recognized (see sessionCaptionKey). */
 function sessionCaption(s: Session): string | undefined {
-  const key = sessionCaptionKey(s.modelLoading, s.micFallback !== null)
+  const key = sessionCaptionKey(s.modelLoading, s.micFallback !== null, s.phase === 'recording')
   return key ? mt(key) : undefined
 }
 
@@ -232,7 +235,8 @@ function clearAllTimers(s: Session): void {
   clearRecordingTimers(s)
   clearTimeout(s.lastSegmentTimer)
   clearInterval(s.modelPoll)
-  s.lastSegmentTimer = s.modelPoll = undefined
+  clearTimeout(s.modelReadyTimer)
+  s.lastSegmentTimer = s.modelPoll = s.modelReadyTimer = undefined
 }
 
 function revealOverlay(s: Session): void {
@@ -307,8 +311,10 @@ function scheduleCut(s: Session): void {
   )
 }
 
-/** While the model is still loading after a cold start, the overlay says so; it clears the moment
- *  the worker reports the model loaded (to the default-mic note, if that is up). */
+/** While the model is still loading after a cold start, the overlay says so (a spinning ring, and
+ *  "speak, the model is loading": the audio is recorded meanwhile). The moment the worker reports
+ *  the model loaded, a dictation that still records shows it for a moment (a green flash, "model
+ *  ready"); then the line goes back to the default-mic note, if that is up. */
 function watchModelLoad(s: Session): void {
   s.modelPoll = setInterval(() => {
     if (session !== s) {
@@ -320,7 +326,18 @@ function watchModelLoad(s: Session): void {
     s.modelPoll = undefined
     s.modelLoading = false
     log('info', `dictation #${s.id}: speech model ready ${secondsSince(s.startedAt)} s after the press`)
-    if (state.caption) setState({ caption: sessionCaption(s) })
+    if (s.phase !== 'recording') {
+      // Already stopped: the spinner of the recognition says the rest.
+      setState({ model: undefined, ...(state.caption ? { caption: sessionCaption(s) } : {}) })
+      return
+    }
+    setState({ model: 'ready', caption: mt('dictation.modelReady') })
+    s.modelReadyTimer = setTimeout(() => {
+      s.modelReadyTimer = undefined
+      if (session !== s || state.model !== 'ready') return
+      // A stop meanwhile put its own line (recognition): keep it.
+      setState({ model: undefined, ...(s.phase === 'recording' ? { caption: sessionCaption(s) } : {}) })
+    }, MODEL_READY_SHOW_MS)
   }, 400)
 }
 
@@ -381,7 +398,14 @@ function startSession(kind: DictationKind, mode: HotkeyMode, tentative: boolean)
     s.startError = err
   }
   armRecordingTimers(s)
-  setState({ phase: 'recording', kind, message: '', remainingSec: undefined, caption: sessionCaption(s) })
+  setState({
+    phase: 'recording',
+    kind,
+    message: '',
+    remainingSec: undefined,
+    caption: sessionCaption(s),
+    model: s.modelLoading ? 'loading' : undefined
+  })
   if (tentative) {
     s.revealTimer = setTimeout(
       () => revealTentative(s),
@@ -497,14 +521,14 @@ function closeSession(
   // this session's id).
   const cmd: DictationCaptureCommand = { sessionId: s.id, segment: s.segment, discard: true }
   recorderWebContents()?.send(IPC.dictationCaptureStop, cmd)
-  setState({ phase, kind: s.kind, message, remainingSec: undefined, caption })
+  setState({ phase, kind: s.kind, message, remainingSec: undefined, caption, model: undefined })
   // No notification while the app quits: a recognition cut off by the quit is not news.
   if (notice && !quitting) notify(notice)
   const token = ++overlayToken
   setTimeout(
     () => {
       if (token !== overlayToken || session) return
-      setState({ phase: 'idle', kind: null, message: '', remainingSec: undefined, caption: undefined })
+      setState({ phase: 'idle', kind: null, message: '', remainingSec: undefined, caption: undefined, model: undefined })
       hideOverlay()
     },
     phase === 'error' ? (caption ? ERROR_CAPTION_SHOW_MS : ERROR_SHOW_MS) : DONE_SHOW_MS
@@ -525,7 +549,7 @@ function cancelSession(s: Session, why: string): void {
   recorderWebContents()?.send(IPC.dictationCaptureStop, cmd)
   log('info', `dictation #${s.id}: cancelled (${why}), its audio is discarded`)
   overlayToken++
-  setState({ phase: 'idle', kind: null, message: '', remainingSec: undefined, caption: undefined })
+  setState({ phase: 'idle', kind: null, message: '', remainingSec: undefined, caption: undefined, model: undefined })
   hideOverlay()
 }
 
@@ -995,7 +1019,7 @@ export function flushDictationForQuit(why: string): void {
   const cmd: DictationCaptureCommand = { sessionId: s.id, segment: s.segment, discard: true }
   recorderWebContents()?.send(IPC.dictationCaptureStop, cmd)
   overlayToken++
-  setState({ phase: 'idle', kind: null, message: '', remainingSec: undefined, caption: undefined })
+  setState({ phase: 'idle', kind: null, message: '', remainingSec: undefined, caption: undefined, model: undefined })
   hideOverlay()
   if (s.delivered) return // in the history and on the clipboard already
   const { text, missing } = recognizedSoFar(s.texts, s.lastSegment ?? s.segment)

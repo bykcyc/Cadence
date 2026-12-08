@@ -124,6 +124,13 @@ describe('sessionCaptionKey (the line under the overlay icon)', () => {
     expect(sessionCaptionKey(true, false)).toBe('dictation.modelLoading')
   })
 
+  it('tells to speak while it records and the model loads: the audio is kept from the press', () => {
+    expect(sessionCaptionKey(true, false, true)).toBe('dictation.modelLoadingSpeak')
+    expect(sessionCaptionKey(true, true, true)).toBe('dictation.modelLoadingSpeak')
+    expect(sessionCaptionKey(false, true, true)).toBe('dictation.capDefaultMic')
+    expect(sessionCaptionKey(false, false, true)).toBeNull()
+  })
+
   it('shows nothing for a dictation with the selected mic and a loaded model', () => {
     expect(sessionCaptionKey(false, false)).toBeNull()
   })
