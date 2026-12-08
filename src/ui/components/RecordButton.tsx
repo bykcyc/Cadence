@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Mic, Square } from 'lucide-react'
-import { useApp } from '../state/app'
+import { useT, useRecording, useActions } from '../state/app'
 import { formatDuration } from '../lib/format'
 import { cn } from '../lib/cn'
 import { Spinner } from './ui'
@@ -10,7 +10,9 @@ import { Spinner } from './ui'
 const STOP_WHILE_STARTING_MS = 4_000
 
 export function RecordButton(): ReactNode {
-  const { recording, toggleRecording, t } = useApp()
+  const recording = useRecording()
+  const { toggleRecording } = useActions()
+  const { t } = useT()
   const status = recording.status
   const [slowStart, setSlowStart] = useState(false)
   useEffect(() => {

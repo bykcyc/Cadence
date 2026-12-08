@@ -14,6 +14,13 @@ import {
   type DeviceEntry
 } from '../recorder/devices'
 import { DEFAULT_MODELS, defaultNotesPrompt, effectiveNotesPrompt } from '@shared/notes'
+import {
+  MAX_CUSTOM_CONTEXT,
+  MIN_CUSTOM_CONTEXT,
+  customChatEndpoint,
+  customContext,
+  customServerLabel
+} from '@shared/llm'
 import { DEFAULT_POLISH_PROMPT } from '@shared/dictation'
 import { findDuplicate, isModifierOnly } from '@shared/hotkey-chords'
 import { captureAlertMessage, meterFraction } from '@shared/capture-alerts'
@@ -32,10 +39,15 @@ import type {
   TitleBackfillState
 } from '@shared/types'
 
-const PROVIDER_LABELS: Record<NotesProvider, string> = {
+const PROVIDER_LABELS: Record<Exclude<NotesProvider, 'custom'>, string> = {
   deepseek: 'DeepSeek',
   openrouter: 'OpenRouter',
   mistral: 'Mistral'
+}
+
+/** How the settings name the provider in use: a custom server by its host ("localhost:11434"). */
+function providerName(s: PublicSettings): string {
+  return s.notesProvider === 'custom' ? customServerLabel(s.customLlmUrl) : PROVIDER_LABELS[s.notesProvider]
 }
 
 function Section({
@@ -208,6 +220,66 @@ function PortField({ value, onSave }: { value: number; onSave: (port: number) =>
       />
       {!valid && <span className="text-xs text-red-500">{t('field.portInvalid')}</span>}
     </div>
+  )
+}
+
+/** The base address of a custom OpenAI-compatible server: saved on Enter or when the field is left,
+ *  so a half-typed address is never used. The line under it shows where requests will go. */
+function ServerUrlField({ value, onSave }: { value: string; onSave: (url: string) => void }): ReactNode {
+  const { t } = useApp()
+  const [draft, setDraft] = useState(value)
+  useEffect(() => setDraft(value), [value])
+  const endpoint = customChatEndpoint(draft)
+  const valid = !draft.trim() || endpoint !== null
+  const commit = (): void => {
+    const v = draft.trim()
+    if ((v === '' || endpoint) && v !== value) onSave(v)
+  }
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <input
+        spellCheck={false}
+        className={cn(inputClass(), !valid && 'border-red-400 focus:border-red-400')}
+        placeholder="http://localhost:11434/v1"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit()
+          if (e.key === 'Escape') setDraft(value)
+        }}
+        onBlur={commit}
+      />
+      {valid ? (
+        endpoint && <span className="max-w-64 truncate text-xs text-neutral-400" title={endpoint}>{endpoint}</span>
+      ) : (
+        <span className="text-xs text-red-500">{t('field.baseUrlInvalid')}</span>
+      )}
+    </div>
+  )
+}
+
+/** The context of a custom server, in tokens: saved on Enter or when the field is left, only within
+ *  MIN_CUSTOM_CONTEXT..MAX_CUSTOM_CONTEXT. */
+function ContextField({ value, onSave }: { value: number; onSave: (n: number) => void }): ReactNode {
+  const [draft, setDraft] = useState(String(value))
+  useEffect(() => setDraft(String(value)), [value])
+  const n = Number(draft)
+  const valid = /^d+$/.test(draft.trim()) && n >= MIN_CUSTOM_CONTEXT && n <= MAX_CUSTOM_CONTEXT
+  const commit = (): void => {
+    if (valid && n !== value) onSave(n)
+  }
+  return (
+    <input
+      inputMode="numeric"
+      className={cn(inputClass(), 'w-32', !valid && 'border-red-400 focus:border-red-400')}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') commit()
+        if (e.key === 'Escape') setDraft(String(value))
+      }}
+      onBlur={commit}
+    />
   )
 }
 
@@ -868,10 +940,24 @@ export function SettingsScreen(): ReactNode {
               options={[
                 { value: 'deepseek', label: 'DeepSeek' },
                 { value: 'openrouter', label: 'OpenRouter' },
-                { value: 'mistral', label: 'Mistral' }
+                { value: 'mistral', label: 'Mistral' },
+                { value: 'custom', label: t('provider.custom') }
               ]}
             />
           </Row>
+          {settings.notesProvider === 'custom' && (
+            <>
+              <Row label={t('field.baseUrl')} hint={t('baseUrl.hint')}>
+                <ServerUrlField value={settings.customLlmUrl} onSave={(url) => set({ customLlmUrl: url })} />
+              </Row>
+              <Row label={t('field.contextSize')} hint={t('contextSize.hint')}>
+                <ContextField
+                  value={customContext(settings)}
+                  onSave={(n) => set({ customLlmContext: n })}
+                />
+              </Row>
+            </>
+          )}
           <Row label={t('field.model')}>
             <div className="flex flex-col items-end gap-1.5">
               {/* Model is stored per provider, so switching DeepSeek/OpenRouter/Mistral keeps each
@@ -892,14 +978,15 @@ export function SettingsScreen(): ReactNode {
                       title={modelValue}
                       onChange={(e) => setModel(e.target.value)}
                     />
-                    {provider === 'openrouter' && (
+                    {(provider === 'openrouter' || provider === 'custom') && (
                       <Button variant="secondary" onClick={() => setPickerOpen(true)}>
                         <ListFilter className="h-4 w-4" />
                         {t('field.chooseModel')}
                       </Button>
                     )}
-                    {provider === 'openrouter' && pickerOpen && (
+                    {(provider === 'openrouter' || provider === 'custom') && pickerOpen && (
                       <ModelPickerModal
+                        provider={provider}
                         current={modelValue}
                         onPick={setModel}
                         onClose={() => setPickerOpen(false)}
@@ -917,7 +1004,7 @@ export function SettingsScreen(): ReactNode {
             <SecretField
               key={settings.notesProvider}
               tail={settings.notesApiKeyTails[settings.notesProvider]}
-              placeholder={t('placeholder.providerKey')}
+              placeholder={settings.notesProvider === 'custom' ? t('placeholder.optionalKey') : t('placeholder.providerKey')}
               onSave={(value) => setSecret({ kind: 'apiKey', provider: settings.notesProvider, value })}
             />
           </Row>
@@ -967,7 +1054,7 @@ export function SettingsScreen(): ReactNode {
             <Toggle checked={settings.autoNotes} onChange={(v) => set({ autoNotes: v })} />
           </Row>
           <Row
-            label={t('field.autoTitles', { provider: PROVIDER_LABELS[settings.notesProvider] })}
+            label={t('field.autoTitles', { provider: providerName(settings) })}
             hint={t('autoTitles.hint')}
           >
             <Toggle checked={settings.autoTitles} onChange={(v) => set({ autoTitles: v })} />

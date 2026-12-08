@@ -25,7 +25,7 @@ describe('polish job', () => {
   it('sends the plain editor prompt for polish, with the dictation as the user message', async () => {
     expect(await runPolish('raw text')).toBe('ok')
     expect(h.calls).toEqual([
-      { text: 'raw text', opts: { system: buildPolishSystem(DEFAULT_POLISH_PROMPT), temperature: 0.2 } }
+      { text: 'raw text', opts: { system: buildPolishSystem(DEFAULT_POLISH_PROMPT), temperature: 0.2, noReasoning: true } }
     ])
     expect(h.calls[0].opts.system).not.toContain('TRANSLATE')
   })
@@ -38,6 +38,7 @@ describe('polish job', () => {
     expect(system.endsWith('\n\nTranscript:')).toBe(true)
     expect(h.calls[0].text).toBe('raw text')
     expect(h.calls[0].opts.temperature).toBe(0.2)
+    expect((h.calls[0].opts as { noReasoning?: boolean }).noReasoning).toBe(true)
   })
 
   it('translates into English when no language is set', async () => {

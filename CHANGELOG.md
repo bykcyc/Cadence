@@ -4,6 +4,39 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Your own OpenAI-compatible server as the LLM provider** (Settings, LLM provider, "Custom
+  (OpenAI-compatible)"): Ollama, LM Studio, llama.cpp, vLLM or any service that speaks the OpenAI
+  chat API, for notes, titles, dictation polish and translation. Fields: the server address (for
+  example http://localhost:11434/v1; /v1 is added to a bare address), the model id ("Choose model"
+  lists the server's models), an optional key (stored like the other keys: the window sees only its
+  last 4 characters) and the server's context in tokens (4096 by default, what Ollama and LM Studio
+  use unless it is raised). No key is required and none is checked. Requests to it get long time
+  limits (15 minutes, 30 for notes). Before a request the text is counted roughly in tokens, and a
+  text longer than the context is not sent: the error says how long it is and what to raise
+  (Ollama would cut it from its beginning without a word). Titles and polish ask the model not to
+  think first (reasoning_effort "none" and enable_thinking false; a server that refuses those
+  fields is asked again without them), and thinking a model writes into its answer in <think> tags
+  is left out.
+
+### Changed
+- **The meeting screen stays light with long transcripts.** The window's shared state is split, so
+  the recording timer no longer re-renders the open meeting, and its transcript re-renders only when
+  the transcript, the speaker names or the playing segment change. The transcript renders only the
+  segments near the visible part (a 30,000-word meeting stays smooth), and its rows are memoized. A click on a time still plays from there, and the segment the player
+  is at is now marked. Notes progress reaches the window at most 4 times a second, and only when
+  the whole percent changes. Find in page (Ctrl+F) sees only the segments on screen.
+
+### Fixed
+- **A cut-off reply no longer passes as finished text.** A reply that stopped at the model's
+  output limit (finish_reason "length") is an error for titles, dictation polish and translation
+  (the dictation then pastes the raw text, and the overlay says "reply cut off"). Notes cut off
+  that way are kept, marked: a notice above them, and "truncated": true in meeting.json (API.md).
+  A streamed reply that ends without [DONE] and without a finish_reason (the connection or the
+  server broke off) is an error, and the notes are not saved.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

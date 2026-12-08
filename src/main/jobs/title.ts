@@ -8,7 +8,8 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { IPC } from '@shared/ipc'
-import { currentApiKey } from '@shared/notes'
+import { currentApiKey, currentModel } from '@shared/notes'
+import { llmSetupProblem } from '@shared/llm'
 import type {
   Meeting,
   TitleBackfillResult,
@@ -230,7 +231,10 @@ export async function makeTitle(meetingId: string, opts: { force: boolean }): Pr
       temperature: 0.3,
       // The default model thinks before it answers (that counts here too): room for it, while the
       // title itself is a few words. Only what is used is paid for.
-      maxTokens: 4000
+      maxTokens: 4000,
+      // A model on the user's own server is asked not to think (minutes on a CPU for a few words).
+      noReasoning: true,
+      replyTokens: 100
     })
     const title = cleanTitle(reply)
     if (!title) throw new Error(mt('title.errUnusable'))
@@ -259,14 +263,21 @@ export async function makeTitle(meetingId: string, opts: { force: boolean }): Pr
   }
 }
 
+/** The i18n key of what the LLM provider still needs (server address, API key, model), or null. */
+function setupProblem(): string | null {
+  const s = getSettings()
+  return llmSetupProblem(s, currentApiKey(s), currentModel(s))
+}
+
 /** After a transcript or notes are done: the title, if automatic titles are on and the meeting has
  *  none yet. Never throws. */
 export async function maybeAutoTitle(meetingId: string): Promise<void> {
   try {
     const settings = getSettings()
     if (!settings.autoTitles) return
-    if (!currentApiKey(settings)) {
-      log('info', `title: ${meetingId}: no automatic title, no API key is set`)
+    const problem = setupProblem()
+    if (problem) {
+      log('info', `title: ${meetingId}: no automatic title, the LLM provider is not set up (${problem})`)
       return
     }
     const m = await getMeeting(meetingId)
@@ -347,7 +358,8 @@ export async function backfillTitles(meetings: Meeting[]): Promise<TitleBackfill
   }
   let inARow = 0
   try {
-    if (!currentApiKey(getSettings())) throw new Error(mt('llm.errNoApiKey'))
+    const problem = setupProblem()
+    if (problem) throw new Error(mt(problem))
     report()
     log('info', `title: naming ${meetings.length} meetings without a title`)
     for (const m of meetings) {

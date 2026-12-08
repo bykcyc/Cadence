@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { AlertCircle, X } from 'lucide-react'
 import { captureAlertMessage, isSevereAlert } from '@shared/capture-alerts'
-import { useApp } from '../state/app'
+import { useT } from '../state/app'
 import { useCaptureAlerts } from '../state/capture'
 import { cn } from '../lib/cn'
 
@@ -9,7 +9,7 @@ import { cn } from '../lib/cn'
  *  (each clears when the problem ends), and a failed start (until the next start). Hiding one keeps
  *  it hidden for the rest of that recording. */
 export function CaptureAlerts(): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   const alerts = useCaptureAlerts()
   const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set())
   const shown = alerts.filter((a) => !hidden.has(a.id))

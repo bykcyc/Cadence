@@ -48,7 +48,49 @@ export function jobKey(meetingId: string, kind: JobProgress['kind']): string {
   return `${meetingId}:${kind}`
 }
 
+// The state is split into contexts that change at different rates, so a part of the window
+// re-renders only for what it shows: the recording's timer ticks every second, notes stream their
+// progress, and the meeting screen (a transcript of 30,000+ words) needs neither. useApp() still
+// gives all of it, for the parts that show a bit of everything (Settings, the shell).
+
+/** The language of the window and its translate function: changes only with the language setting. */
+interface I18nValue {
+  locale: Locale
+  t: TranslateFn
+}
+/** The settings without the secrets, and the ways to change them. */
+interface SettingsValue {
+  settings: PublicSettings | null
+  updateSettings: AppContextValue['updateSettings']
+  setSecret: AppContextValue['setSecret']
+  refreshSettings: AppContextValue['refreshSettings']
+}
+interface MeetingsValue {
+  meetings: Meeting[]
+  loading: boolean
+  refreshMeetings: () => Promise<void>
+}
+/** Which meeting is being recorded or saved: changes at start and stop, not with the timer. */
+interface LiveValue {
+  status: RecordingState['status']
+  meetingId: string | null
+}
+/** The functions that start jobs: never change. */
+interface ActionsValue {
+  toggleRecording: () => Promise<void>
+  runTranscription: AppContextValue['runTranscription']
+  runNotes: AppContextValue['runNotes']
+}
+
 const AppContext = createContext<AppContextValue | null>(null)
+const I18nContext = createContext<I18nValue | null>(null)
+const SettingsContext = createContext<SettingsValue | null>(null)
+const MeetingsContext = createContext<MeetingsValue | null>(null)
+const RecordingContext = createContext<RecordingState | null>(null)
+const LiveContext = createContext<LiveValue | null>(null)
+const MlContext = createContext<MlState | null>(null)
+const JobsContext = createContext<Record<string, JobProgress> | null>(null)
+const ActionsContext = createContext<ActionsValue | null>(null)
 
 const initialRecording: RecordingState = {
   status: 'idle',
@@ -217,11 +259,88 @@ export function AppProvider({ children }: { children: ReactNode }): ReactNode {
     ]
   )
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+  const i18n = useMemo<I18nValue>(() => ({ locale, t }), [locale, t])
+  const settingsValue = useMemo<SettingsValue>(
+    () => ({ settings, updateSettings, setSecret, refreshSettings }),
+    [settings, updateSettings, setSecret, refreshSettings]
+  )
+  const meetingsValue = useMemo<MeetingsValue>(
+    () => ({ meetings, loading, refreshMeetings }),
+    [meetings, loading, refreshMeetings]
+  )
+  const live = useMemo<LiveValue>(
+    () => ({ status: recording.status, meetingId: recording.meetingId }),
+    [recording.status, recording.meetingId]
+  )
+  const actions = useMemo<ActionsValue>(
+    () => ({ toggleRecording, runTranscription, runNotes }),
+    [toggleRecording, runTranscription, runNotes]
+  )
+
+  return (
+    <AppContext.Provider value={value}>
+      <I18nContext.Provider value={i18n}>
+        <SettingsContext.Provider value={settingsValue}>
+          <MeetingsContext.Provider value={meetingsValue}>
+            <LiveContext.Provider value={live}>
+              <RecordingContext.Provider value={recording}>
+                <MlContext.Provider value={ml}>
+                  <JobsContext.Provider value={jobs}>
+                    <ActionsContext.Provider value={actions}>{children}</ActionsContext.Provider>
+                  </JobsContext.Provider>
+                </MlContext.Provider>
+              </RecordingContext.Provider>
+            </LiveContext.Provider>
+          </MeetingsContext.Provider>
+        </SettingsContext.Provider>
+      </I18nContext.Provider>
+    </AppContext.Provider>
+  )
 }
 
+function need<T>(value: T | null, hook: string): T {
+  if (value === null) throw new Error(`${hook} must be used within AppProvider`)
+  return value
+}
+
+/** All of the state. A component that uses it re-renders on every change, the recording timer
+ *  included: the meeting screen uses the narrow hooks below instead. */
 export function useApp(): AppContextValue {
-  const ctx = useContext(AppContext)
-  if (!ctx) throw new Error('useApp must be used within AppProvider')
-  return ctx
+  return need(useContext(AppContext), 'useApp')
+}
+
+/** The language and the translate function. */
+export function useT(): I18nValue {
+  return need(useContext(I18nContext), 'useT')
+}
+
+export function useSettings(): SettingsValue {
+  return need(useContext(SettingsContext), 'useSettings')
+}
+
+export function useMeetings(): MeetingsValue {
+  return need(useContext(MeetingsContext), 'useMeetings')
+}
+
+/** The whole recording state, its timer included (changes every second while recording). */
+export function useRecording(): RecordingState {
+  return need(useContext(RecordingContext), 'useRecording')
+}
+
+/** Which meeting is being recorded or saved, without the timer. */
+export function useLiveRecording(): LiveValue {
+  return need(useContext(LiveContext), 'useLiveRecording')
+}
+
+export function useMl(): MlState {
+  return need(useContext(MlContext), 'useMl')
+}
+
+/** The latest progress of every job, by jobKey. */
+export function useJobs(): Record<string, JobProgress> {
+  return need(useContext(JobsContext), 'useJobs')
+}
+
+export function useActions(): ActionsValue {
+  return need(useContext(ActionsContext), 'useActions')
 }

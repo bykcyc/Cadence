@@ -2,13 +2,14 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 import { createPortal } from 'react-dom'
 import { RefreshCw, Search, X } from 'lucide-react'
 import type { LlmModelInfo } from '@shared/types'
-import { useApp } from '../state/app'
+import { useT } from '../state/app'
 import { cn } from '../lib/cn'
 import { ipcErrorText } from '../lib/errors'
 import { filterModels, formatContext, formatPrice, isFree } from '../lib/models'
 import { Button, Spinner } from './ui'
 
 // The catalog is cached for the app session, so reopening the picker is instant. "Refresh" reloads.
+// The list of a custom server is not cached: the server, or the models in it, change more often.
 let catalogCache: LlmModelInfo[] | null = null
 
 const PAGE = 10
@@ -17,18 +18,22 @@ const PAGE = 10
  * Modal for choosing an OpenRouter model out of the full catalog (hundreds of models): search,
  * "free only", a scrollable list with price and context size, keyboard navigation
  * (arrows / PgUp / PgDn, Enter = OK, Esc = cancel). Double-click picks a model right away.
+ * With provider 'custom': the models the user's own server lists, without prices.
  */
 export function ModelPickerModal({
   current,
   onPick,
-  onClose
+  onClose,
+  provider = 'openrouter'
 }: {
   current: string
   onPick: (id: string) => void
   onClose: () => void
+  provider?: 'openrouter' | 'custom'
 }): ReactNode {
-  const { t } = useApp()
-  const [models, setModels] = useState<LlmModelInfo[] | null>(catalogCache)
+  const { t } = useT()
+  const custom = provider === 'custom'
+  const [models, setModels] = useState<LlmModelInfo[] | null>(custom ? null : catalogCache)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
@@ -43,9 +48,9 @@ export function ModelPickerModal({
     setError('')
     try {
       // With the stored OpenRouter key, if there is one: the window never has it.
-      const res = await window.api.llm.getModels()
+      const res = await window.api.llm.getModels(provider)
       if (res.models) {
-        catalogCache = res.models
+        if (!custom) catalogCache = res.models
         setModels(res.models)
       } else {
         setError(`${t('llm.modelsError')}${res.error ? `: ${res.error}` : ''}`)
@@ -58,7 +63,7 @@ export function ModelPickerModal({
   }
 
   useEffect(() => {
-    if (!catalogCache) void load()
+    if (custom || !catalogCache) void load()
     searchRef.current?.focus()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -120,14 +125,14 @@ export function ModelPickerModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={t('models.title')}
+        aria-label={t(custom ? 'models.titleCustom' : 'models.title')}
         onKeyDown={onKeyDown}
         className="flex h-[min(80vh,760px)] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/5 dark:bg-neutral-800 dark:ring-white/10"
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-neutral-200 px-5 py-4 dark:border-neutral-700">
           <h2 className="text-base font-semibold text-neutral-900 dark:text-white">
-            {t('models.title')}
+            {t(custom ? 'models.titleCustom' : 'models.title')}
           </h2>
           <button
             type="button"
@@ -152,17 +157,19 @@ export function ModelPickerModal({
                 className="w-full rounded-lg border border-neutral-200 bg-white py-2 pl-8 pr-3 text-sm text-neutral-800 outline-none focus:border-accent-400 dark:border-neutral-600 dark:bg-neutral-900 dark:text-neutral-100"
               />
             </div>
-            <label className="flex shrink-0 cursor-pointer select-none items-center gap-1.5 text-sm text-neutral-600 dark:text-neutral-300">
-              <input
-                type="checkbox"
-                checked={freeOnly}
-                onChange={(e) => setFreeOnly(e.target.checked)}
-                className="h-4 w-4 accent-accent-500"
-              />
-              {t('models.freeOnly')}
-            </label>
+            {!custom && (
+              <label className="flex shrink-0 cursor-pointer select-none items-center gap-1.5 text-sm text-neutral-600 dark:text-neutral-300">
+                <input
+                  type="checkbox"
+                  checked={freeOnly}
+                  onChange={(e) => setFreeOnly(e.target.checked)}
+                  className="h-4 w-4 accent-accent-500"
+                />
+                {t('models.freeOnly')}
+              </label>
+            )}
           </div>
-          <p className="text-xs text-neutral-400">{t('models.perM')}</p>
+          {!custom && <p className="text-xs text-neutral-400">{t('models.perM')}</p>}
         </div>
 
         {/* List */}
@@ -212,7 +219,7 @@ export function ModelPickerModal({
                     <div className="truncate text-sm font-medium text-neutral-800 dark:text-neutral-100">
                       {m.name}
                     </div>
-                    <div className="truncate font-mono text-xs text-neutral-500">{m.id}</div>
+                    {m.name !== m.id && <div className="truncate font-mono text-xs text-neutral-500">{m.id}</div>}
                   </div>
                   <div className="flex shrink-0 flex-col items-end gap-0.5 text-xs text-neutral-500">
                     {free ? (

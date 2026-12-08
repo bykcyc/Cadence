@@ -4,6 +4,7 @@ import { join, basename } from 'node:path'
 import { copyFileSync, renameSync } from 'node:fs'
 import type { AppSettings } from '@shared/types'
 import { DEFAULT_NOTES_PROMPT } from '@shared/notes'
+import { DEFAULT_CUSTOM_CONTEXT } from '@shared/llm'
 import { DEFAULT_POLISH_PROMPT } from '@shared/dictation'
 import { UiohookKey } from 'uiohook-napi'
 import { log } from './logger'
@@ -116,6 +117,8 @@ function makeStore(): Store<AppSettings> {
       notesApiKey: null,
       notesApiKeys: {},
       notesPrompt: DEFAULT_NOTES_PROMPT,
+      customLlmUrl: '',
+      customLlmContext: DEFAULT_CUSTOM_CONTEXT,
       autoTranscribe: false,
       autoDiarize: false,
       autoNotes: false,

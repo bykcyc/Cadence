@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react'
-import { useApp } from '../state/app'
+import { useRecording } from '../state/app'
 import { formatDuration } from '../lib/format'
 
 export function TitleBar(): ReactNode {
-  const { recording } = useApp()
+  const recording = useRecording()
   const active = recording.status === 'recording' || recording.status === 'starting'
 
   return (
