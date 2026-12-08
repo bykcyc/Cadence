@@ -120,6 +120,24 @@ def get_diar(hf_token: str):
     return _diar
 
 
+def _diar_model_cached() -> bool:
+    """True when the pipeline's config is in a local cache (it was loaded once): pyannote 3 keeps
+    its models in PYANNOTE_CACHE (default ~/.cache/torch/pyannote), otherwise the Hugging Face
+    cache. When that cannot be told, True: the warmup then tries as before."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        pyannote_cache = os.environ.get("PYANNOTE_CACHE") or os.path.join(
+            os.path.expanduser("~"), ".cache", "torch", "pyannote"
+        )
+        return any(
+            isinstance(try_to_load_from_cache(DIAR_MODEL, "config.yaml", cache_dir=d), str)
+            for d in (pyannote_cache, None)
+        )
+    except Exception:  # noqa: BLE001
+        return True
+
+
 app = FastAPI(title="Cadence diarization worker")
 
 
@@ -251,6 +269,12 @@ def main():
         # Best-effort pre-load so the first /diarize is fast. Needs the gated model cached
         # (or a token on the first call); ignore failures — /diarize reports them clearly.
         def _warm():
+            if not _diar_model_cached():
+                # The warmup has no token, so a model that was never downloaded cannot load here.
+                # Not a problem: the first /diarize brings the token and downloads it. Kept free
+                # of "fail"/"error" so the app logs it as info, not as a warning.
+                print("[diar] warmup: the model is not downloaded yet, the first request fetches it", flush=True)
+                return
             try:
                 get_diar("")
             except Exception as e:  # noqa: BLE001
