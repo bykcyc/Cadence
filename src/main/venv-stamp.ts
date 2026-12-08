@@ -15,7 +15,16 @@ import { join } from 'node:path'
 
 export const STAMP_FILE = 'cadence-env.json'
 
-export type EnvSet = 'onnx-cpu' | 'onnx-gpu' | 'diarization'
+/** onnx-cpu / onnx-gpu: speech recognition; the "-next" ones have onnx-asr from git for the
+ *  experimental GigaAM-v4. diarization: pyannote 3.1 (default); diarization-community1: the
+ *  experimental pyannote community-1 (pyannote.audio 4). */
+export type EnvSet =
+  | 'onnx-cpu'
+  | 'onnx-gpu'
+  | 'onnx-cpu-next'
+  | 'onnx-gpu-next'
+  | 'diarization'
+  | 'diarization-community1'
 
 export interface EnvStamp {
   set: EnvSet

@@ -30,6 +30,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   think first (reasoning_effort "none" and enable_thinking false; a server that refuses those
   fields is asked again without them), and thinking a model writes into its answer in <think> tags
   is left out.
+- **Experimental engines (Settings, Experimental engines; all off by default).** Candidates to be
+  tested on real meetings before any default changes. The defaults stay Parakeet v3, blind 120 s
+  chunks and pyannote 3.1.
+  - **Speech model:** "Russian and English (GigaAM-v3)" next to the multilingual Parakeet v3, and two
+    test builds: GigaAM-v4 (onnx-asr from its git commit 685bfb2, in a separate environment) and
+    Parakeet Ultra (an unofficial ONNX export at a pinned revision, CC BY 4.0). End-to-end GigaAM only
+    (punctuation, case, digits). Words are read from GigaAM's 40 ms timestamp grid; a dictation still
+    gets one clean line of text.
+  - **Cutting long audio in pauses:** Silero VAD (through onnx-asr) cuts recordings only in pauses,
+    in segments of at most 24 s with 200 ms of padding and a 500 ms pause; a segment unfinished at the
+    end of a 120 s window is recognized with the next window, so no word is cut. The model is locked
+    per batch of segments, so a dictation does not wait for a whole window. Broken empty segments of
+    onnx-asr 0.11 are dropped. A dictation short enough for one call is recognized whole, as before.
+  - **int8 weights on the CPU** for the speech model.
+  - **Speaker detection:** pyannote community-1 (pyannote.audio 4.0.7 in its own pinned environment,
+    embedding batch of 4 against its video memory spike) and Nemotron 3 Diarization (NVIDIA's
+    prebuilt nemo-speech 0.3.1, downloaded once and checked against its published SHA-256). All engines
+    share one word attribution path: turns of one speaker up to 1 s apart are joined, speakers with
+    under 8 s of speech are merged into their nearest neighbour, and the chosen number of speakers is
+    applied by merging labels after detection. Nemotron hears only the meeting track when "Me / Others"
+    can be told from the two tracks; a meeting where it used all 8 speaker slots is marked
+    (`speakerSlotsFull` in the transcript). If an experimental engine fails, finds no turn or one turn
+    for the whole file, pyannote 3.1 runs instead.
+- **Evaluation tools** (`scripts/eval`, `ml/eval`): word error rate, the share of Latin IT terms
+  recognized and word-to-speaker attribution errors, computed with the app's own code, plus time,
+  peak RAM and video memory, and speaker labels in the first and last hour. The win criteria are
+  written down before any result (`scripts/eval/CRITERIA.md`), with a guide to preparing the test
+  recordings and excerpts.
+- `THIRD_PARTY_LICENSES.md`: licenses and attributions of the models and programs downloaded on first
+  use, including OpenMDW-1.1 for Nemotron and CC BY 4.0 for Parakeet Ultra.
 
 ### Changed
 - **Electron 45** (45.6.1, Chromium 156, Node 24) instead of the unsupported Electron 33: security
@@ -56,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segments near the visible part (a 30,000-word meeting stays smooth), and its rows are memoized. A click on a time still plays from there, and the segment the player
   is at is now marked. Notes progress reaches the window at most 4 times a second, and only when
   the whole percent changes. Find in page (Ctrl+F) sees only the segments on screen.
+- The transcript's `engine` field names the speech model, and the cached recognition of a meeting is
+  recognized again when the speech model or chunking changed since.
 
 ### Fixed
 - **A cut-off reply no longer passes as finished text.** A reply that stopped at the model's

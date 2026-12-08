@@ -67,10 +67,32 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from asr_chunking import (
+    WINDOW_SEC,
+    WordSink,
+    join_texts,
+    segment_from_result,
+    split_window,
+    vad_params_from_env,
+    valid_segments,
+    words_from_tokens,
+)
+from asr_models import resolve_chunking, resolve_model, resolve_quantization, snapshot_patterns
+
 logging.basicConfig(level=logging.WARNING)
 
-ASR_MODEL = os.environ.get("PARAKEET_ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
-ASR_CHUNK_SECONDS = float(os.environ.get("ASR_CHUNK_SECONDS", "120"))
+# The speech model, its quantization and how long audio is cut are chosen by the app at spawn
+# (src/main/ml-manager.ts); a change restarts the worker. See asr_models.py.
+MODEL = resolve_model(os.environ.get("CADENCE_ASR_MODEL"))
+QUANTIZATION = resolve_quantization(os.environ.get("CADENCE_ASR_QUANT"), WANT_GPU)
+CHUNKING = resolve_chunking(os.environ.get("CADENCE_ASR_CHUNKING"), MODEL)
+VAD_PARAMS = vad_params_from_env()
+# PARAKEET_ONNX_MODEL is the older override of the default model's onnx-asr name (development).
+ASR_MODEL = (
+    os.environ.get("PARAKEET_ONNX_MODEL", MODEL.onnx_name) if MODEL.id == "parakeet-v3" else MODEL.onnx_name
+)
+# Blind chunks of the "fixed" path (and the longest audio recognized in one call).
+ASR_CHUNK_SECONDS = min(float(os.environ.get("ASR_CHUNK_SECONDS", "120")), MODEL.max_single_sec)
 PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"] if WANT_GPU else ["CPUExecutionProvider"]
 DEVICE_REQUESTED = "cuda" if WANT_GPU else "cpu"
 # The device the model really runs on. With a GPU request it is unknown (None) until the model has
@@ -79,6 +101,8 @@ DEVICE_REQUESTED = "cuda" if WANT_GPU else "cpu"
 _device: Optional[str] = None if WANT_GPU else "cpu"
 
 _asr = None
+_raw = None  # the model without adapters (with_vad must come before with_timestamps)
+_asr_vad = None  # the model behind Silero VAD, with timestamps, built on the first "vad" request
 _asr_lock = threading.Lock()
 # One inference at a time. Concurrent requests (a long meeting + a dictation, or several meetings)
 # otherwise run model.recognize in parallel threads and fight for GPU memory -> OOM / worker crash.
@@ -143,23 +167,47 @@ def _resolve_device(model) -> str:
     return "cpu"
 
 
+def _model_path() -> Optional[str]:
+    """A local folder with the model's files, for a model onnx-asr does not know by name: the pinned
+    revision of its Hugging Face repo, downloaded once into the Hugging Face cache."""
+    if not MODEL.repo:
+        return None
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(MODEL.repo, revision=MODEL.revision, allow_patterns=snapshot_patterns(QUANTIZATION))
+
+
+def _load_raw():
+    kwargs = {}
+    if QUANTIZATION:
+        kwargs["quantization"] = QUANTIZATION
+    path = _model_path()
+    try:
+        return onnx_asr.load_model(ASR_MODEL, path, providers=PROVIDERS, **kwargs)
+    except TypeError:  # older onnx-asr without a providers kwarg
+        return onnx_asr.load_model(ASR_MODEL, path, **kwargs)
+
+
 def get_asr():
-    """Load the Parakeet ONNX model (with token-level timestamps), once, thread-safe. On the GPU
-    path, resolves the actual device from the sessions (CUDA may fall back to CPU silently)."""
-    global _asr, _asr_error, _device
+    """Load the speech model (with token-level timestamps), once, thread-safe. On the GPU path,
+    resolves the actual device from the sessions (CUDA may fall back to CPU silently)."""
+    global _asr, _raw, _asr_error, _device
     if _asr is not None:
         return _asr
     with _asr_lock:
         if _asr is None:
             try:
-                try:
-                    m = onnx_asr.load_model(ASR_MODEL, providers=PROVIDERS).with_timestamps()
-                except TypeError:  # older onnx-asr without a providers kwarg
-                    m = onnx_asr.load_model(ASR_MODEL).with_timestamps()
+                raw = _load_raw()
+                m = raw.with_timestamps()
                 # Device first, then the model: /health must never say "loaded" with no device.
                 _device = _resolve_device(m)
+                _raw = raw
                 _asr = m
                 _asr_error = None
+                print(
+                    f"[onnx-worker] speech model {MODEL.id} ({QUANTIZATION or 'fp32'}), chunking {CHUNKING}",
+                    flush=True,
+                )
                 # Electron reads this line (and /health) to learn the device; keep the format.
                 print(f"[onnx-worker] model loaded, device={_device}", flush=True)
             except Exception as e:  # noqa: BLE001
@@ -169,11 +217,33 @@ def get_asr():
     return _asr
 
 
+def get_vad_asr():
+    """The model behind Silero VAD (through onnx-asr), with timestamps: with_vad first, then
+    with_timestamps (the other order returns segments without token timestamps). The VAD runs on the
+    CPU: it is tiny, and keeps the GPU for the speech model."""
+    global _asr_vad
+    if _asr_vad is not None:
+        return _asr_vad
+    get_asr()
+    with _asr_lock:
+        if _asr_vad is None:
+            try:
+                vad = onnx_asr.load_vad("silero", providers=["CPUExecutionProvider"])
+            except TypeError:
+                vad = onnx_asr.load_vad("silero")
+            _asr_vad = _raw.with_vad(vad, **VAD_PARAMS.kwargs()).with_timestamps()
+            print(f"[onnx-worker] silence detection ready ({VAD_PARAMS})", flush=True)
+    return _asr_vad
+
+
 app = FastAPI(title="Cadence ONNX ASR worker")
 
 
 class TranscribeReq(BaseModel):
     audio_path: str
+    # "dictation": audio that fits one call is recognized whole, without silence detection (nothing
+    # quiet is dropped from a dictation); anything else follows the worker's chunking.
+    purpose: Optional[str] = None
 
 
 @app.get("/health")
@@ -186,6 +256,9 @@ def health():
         # then is it known whether CUDA bound or fell back to the CPU.
         "device": _device,
         "asr_model": ASR_MODEL,
+        "asr_model_id": MODEL.id,
+        "asr_quantization": QUANTIZATION or "fp32",
+        "chunking": CHUNKING,
         "asr_loaded": _asr is not None,
         "asr_error": _asr_error,
         "diar_loaded": False,  # diarization is not supported here (use the NeMo worker)
@@ -198,32 +271,16 @@ def warmup():
     return {"ok": True, "device": _device}
 
 
-def _reconstruct_words(result, offset: float):
-    """onnx-asr returns token-level (subword) timestamps; rebuild word-level {start,end,word}.
-    A new word begins at a token that starts with a space (SentencePiece word marker)."""
-    tokens = list(getattr(result, "tokens", []) or [])
-    stamps = list(getattr(result, "timestamps", []) or [])
-    groups = []
-    cur = None
-    for tok, ts in zip(tokens, stamps):
-        if cur is None or tok.startswith(" "):
-            if cur:
-                groups.append(cur)
-            cur = {"start": float(ts), "end": float(ts), "toks": [tok]}
-        else:
-            cur["toks"].append(tok)
-            cur["end"] = float(ts)
-    if cur:
-        groups.append(cur)
-    words = []
-    for i, g in enumerate(groups):
-        text = "".join(g["toks"]).strip()
-        if not text:
-            continue
-        start = g["start"] + offset
-        end = (groups[i + 1]["start"] if i + 1 < len(groups) else g["end"] + 0.3) + offset
-        words.append({"start": round(start, 2), "end": round(end, 2), "word": text})
-    return words
+def _reconstruct_words(result, offset: float, end_hint: Optional[float] = None):
+    """onnx-asr returns token-level (subword) timestamps; rebuild word-level {start,end,word} on the
+    model's timestamp grid (asr_chunking.words_from_tokens)."""
+    return words_from_tokens(
+        list(getattr(result, "tokens", []) or []),
+        list(getattr(result, "timestamps", []) or []),
+        offset,
+        grid=MODEL.grid,
+        end_hint=end_hint,
+    )
 
 
 def _to_segments(words):
@@ -252,7 +309,141 @@ def _to_segments(words):
     return segments
 
 
-def _transcribe_stream(model, audio_path: str):
+def _read_window(audio_path: str, a: int, b: int, nchan: int, sampwidth: int):
+    """Frames [a, b) of a PCM WAV as mono float32 samples in -1..1."""
+    import numpy as np
+
+    with wave.open(audio_path, "rb") as src:
+        src.setpos(a)
+        frames = src.readframes(b - a)
+    if sampwidth == 2:
+        arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 4:
+        arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+    elif sampwidth == 1:
+        arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    else:
+        raise ValueError(f"unsupported WAV sample width {sampwidth}")
+    if nchan > 1:
+        arr = arr.reshape(-1, nchan).mean(axis=1)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def _result_line(texts, words, failed, n_chunks, failed_ranges):
+    data = {"text": join_texts(texts), "words": words, "segments": _to_segments(words)}
+    if failed:
+        logging.warning("transcribe: %d of %d chunks failed (partial transcript)", failed, n_chunks)
+        # Electron marks the transcript as partial and shows where the gaps are.
+        data["failed_chunks"] = failed
+        data["total_chunks"] = n_chunks
+        data["failed_ranges"] = failed_ranges
+    return json.dumps({"type": "result", "data": data}) + "\n"
+
+
+def _fixed_chunks(model, audio_path: str, sr: int, nframes: int, nchan: int, sampwidth: int, chunk_sec: float):
+    """The old path: blind cuts every `chunk_sec`. Yields progress lines, then the result line."""
+    frames_per_chunk = int(chunk_sec * sr)
+    n_chunks = max(1, math.ceil(nframes / float(frames_per_chunk)))
+    all_text, all_words = [], []
+    failed, last_err = 0, ""
+    failed_ranges = []  # [startSec, endSec] of each chunk that failed
+    for i in range(n_chunks):
+        a = i * frames_per_chunk
+        b = min((i + 1) * frames_per_chunk, nframes)
+        if b <= a:
+            continue
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.close()
+        try:
+            with wave.open(audio_path, "rb") as src:
+                src.setpos(a)
+                frames = src.readframes(b - a)
+            with wave.open(tmp.name, "wb") as out:
+                out.setnchannels(nchan)
+                out.setsampwidth(sampwidth)
+                out.setframerate(sr)
+                out.writeframes(frames)
+            del frames
+            print(f"[transcribe] chunk {i + 1}/{n_chunks}", flush=True)
+            # The model is locked per chunk, not per file: a dictation waits for one chunk at most.
+            with _infer_lock:
+                r = model.recognize(tmp.name)
+            text = getattr(r, "text", "") or ""
+            if text:
+                all_text.append(text)
+            all_words.extend(_reconstruct_words(r, a / float(sr)))
+            # Reclaim onnxruntime's per-call buffers each chunk — without this the worker grows
+            # and dies partway through a long (e.g. 84-min / 42-chunk) file.
+            del r
+            gc.collect()
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            last_err = str(e)
+            failed_ranges.append([round(a / sr, 1), round(b / sr, 1)])
+            logging.warning("transcribe chunk %d/%d failed: %s", i + 1, n_chunks, e)
+        finally:
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
+        yield json.dumps({"type": "progress", "value": round((i + 1) / n_chunks, 4)}) + "\n"
+    if failed and failed >= n_chunks:
+        # Nothing was recognized at all — report it instead of a silently empty transcript.
+        yield json.dumps({"type": "error", "message": f"recognition failed for all {n_chunks} chunks: {last_err}"}) + "\n"
+        return
+    yield _result_line(all_text, all_words, failed, n_chunks, failed_ranges)
+
+
+def _vad_windows(audio_path: str, sr: int, nframes: int, nchan: int, sampwidth: int):
+    """Silence-based chunking (asr_chunking.py): windows of WINDOW_SEC, cut by Silero VAD into
+    segments in pauses; a segment unfinished at a window's end is recognized with the next window.
+    Word times are the segment's start plus the window's offset. The model is locked per batch of
+    segments (each step of onnx-asr's iterator), so a dictation never waits for a whole window."""
+    vad_model = get_vad_asr()
+    total = nframes / float(sr)
+    sink = WordSink()
+    texts = []
+    failed, last_err, windows = 0, "", 0
+    failed_ranges = []
+    pos = 0.0
+    while pos < total - 1e-3:
+        end = min(total, pos + WINDOW_SEC)
+        is_last = end >= total - 1e-3
+        window_len = end - pos
+        windows += 1
+        nxt = window_len
+        print(f"[transcribe] window {windows} at {int(pos)} s", flush=True)
+        try:
+            arr = _read_window(audio_path, int(round(pos * sr)), int(round(end * sr)), nchan, sampwidth)
+            it = iter(vad_model.recognize(arr, sample_rate=sr))
+            segs = []
+            while True:
+                with _infer_lock:
+                    r = next(it, None)
+                if r is None:
+                    break
+                segs.append(segment_from_result(r))
+            del arr, it
+            used, nxt = split_window(valid_segments(segs, window_len), window_len, is_last)
+            for s in used:
+                sink.add(words_from_tokens(s.tokens, s.timestamps, pos + s.start, MODEL.grid, end_hint=s.end - s.start))
+                texts.append(s.text)
+            gc.collect()
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            last_err = str(e)
+            failed_ranges.append([round(pos, 1), round(end, 1)])
+            logging.warning("transcribe window %d failed: %s", windows, e)
+            nxt = window_len
+        pos += nxt
+        yield json.dumps({"type": "progress", "value": round(min(1.0, pos / total), 4)}) + "\n"
+    if failed and failed >= windows:
+        yield json.dumps({"type": "error", "message": f"recognition failed for all {windows} windows: {last_err}"}) + "\n"
+        return
+    yield _result_line(texts, sink.words, failed, windows, failed_ranges)
+
+
+def _transcribe_stream(model, audio_path: str, purpose: Optional[str] = None):
     """Yield NDJSON lines: {"type":"progress","value":0..1} per chunk, then a final
     {"type":"result","data":{text,words,segments}}. The Electron side reads this stream
     to drive a real percentage bar (CPU transcription is slow enough to warrant one)."""
@@ -272,9 +463,7 @@ def _transcribe_stream(model, audio_path: str):
                     r = model.recognize(audio_path)
                 words = _reconstruct_words(r, 0.0)
                 yield json.dumps({"type": "progress", "value": 1.0}) + "\n"
-                yield json.dumps(
-                    {"type": "result", "data": {"text": getattr(r, "text", "") or "", "words": words, "segments": _to_segments(words)}}
-                ) + "\n"
+                yield _result_line([getattr(r, "text", "") or ""], words, 0, 1, [])
             except Exception as e2:  # noqa: BLE001
                 logging.warning("transcribe failed: %s", e2)
                 # An error, not an empty "successful" transcript: nothing was recognized.
@@ -283,64 +472,16 @@ def _transcribe_stream(model, audio_path: str):
                 ) + "\n"
             return
 
-        # Chunk long audio so the O(n^2) Conformer encoder fits in memory. onnx-asr has no
-        # back-to-back-call crash (unlike NeMo), so a simple per-chunk recognize loop is safe.
-        frames_per_chunk = int(ASR_CHUNK_SECONDS * sr)
-        n_chunks = max(1, math.ceil(nframes / float(frames_per_chunk)))
-        all_text, all_words = [], []
-        failed, last_err = 0, ""
-        failed_ranges = []  # [startSec, endSec] of each chunk that failed
-        for i in range(n_chunks):
-            a = i * frames_per_chunk
-            b = min((i + 1) * frames_per_chunk, nframes)
-            if b <= a:
-                continue
-            tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-            tmp.close()
-            try:
-                with wave.open(audio_path, "rb") as src:
-                    src.setpos(a)
-                    frames = src.readframes(b - a)
-                with wave.open(tmp.name, "wb") as out:
-                    out.setnchannels(nchan)
-                    out.setsampwidth(sampwidth)
-                    out.setframerate(sr)
-                    out.writeframes(frames)
-                del frames
-                print(f"[transcribe] chunk {i + 1}/{n_chunks}", flush=True)
-                with _infer_lock:
-                    r = model.recognize(tmp.name)
-                text = getattr(r, "text", "") or ""
-                if text:
-                    all_text.append(text)
-                all_words.extend(_reconstruct_words(r, i * ASR_CHUNK_SECONDS))
-                # Reclaim onnxruntime's per-call buffers each chunk — without this the worker grows
-                # and dies partway through a long (e.g. 84-min / 42-chunk) file.
-                del r
-                gc.collect()
-            except Exception as e:  # noqa: BLE001
-                failed += 1
-                last_err = str(e)
-                failed_ranges.append([round(a / sr, 1), round(b / sr, 1)])
-                logging.warning("transcribe chunk %d/%d failed: %s", i + 1, n_chunks, e)
-            finally:
-                try:
-                    os.remove(tmp.name)
-                except OSError:
-                    pass
-            yield json.dumps({"type": "progress", "value": round((i + 1) / n_chunks, 4)}) + "\n"
-        if failed and failed >= n_chunks:
-            # Nothing was recognized at all — report it instead of a silently empty transcript.
-            yield json.dumps({"type": "error", "message": f"recognition failed for all {n_chunks} chunks: {last_err}"}) + "\n"
-            return
-        data = {"text": " ".join(all_text), "words": all_words, "segments": _to_segments(all_words)}
-        if failed:
-            logging.warning("transcribe: %d of %d chunks failed (partial transcript)", failed, n_chunks)
-            # Electron marks the transcript as partial and shows where the gaps are.
-            data["failed_chunks"] = failed
-            data["total_chunks"] = n_chunks
-            data["failed_ranges"] = failed_ranges
-        yield json.dumps({"type": "result", "data": data}) + "\n"
+        duration = nframes / float(sr) if sr else 0.0
+        if purpose == "dictation" and duration <= MODEL.max_single_sec:
+            # A dictation that fits one call: whole, without silence detection.
+            yield from _fixed_chunks(model, audio_path, sr, nframes, nchan, sampwidth, MODEL.max_single_sec)
+        elif CHUNKING == "vad":
+            yield from _vad_windows(audio_path, sr, nframes, nchan, sampwidth)
+        else:
+            # Chunk long audio so the O(n^2) Conformer encoder fits in memory. onnx-asr has no
+            # back-to-back-call crash (unlike NeMo), so a simple per-chunk recognize loop is safe.
+            yield from _fixed_chunks(model, audio_path, sr, nframes, nchan, sampwidth, ASR_CHUNK_SECONDS)
     except Exception as e:  # noqa: BLE001 — surface as a stream error line so the client can react
         logging.warning("transcribe stream failed: %s", e)
         yield json.dumps({"type": "error", "message": str(e)}) + "\n"
@@ -349,7 +490,7 @@ def _transcribe_stream(model, audio_path: str):
 HEARTBEAT_SECONDS = 15
 
 
-def _transcribe_when_loaded(audio_path: str):
+def _transcribe_when_loaded(audio_path: str, purpose: Optional[str] = None):
     """Start the response immediately and send {"type":"ping"} heartbeats while the model is still
     loading (the first run downloads ~2.5 GB). Before, get_asr() ran before any response byte, so a
     slow download looked exactly like a hung worker to the client and got it killed."""
@@ -374,7 +515,7 @@ def _transcribe_when_loaded(audio_path: str):
             yield json.dumps({"type": "error", "message": f"ASR model failed to load: {box['e']}"}) + "\n"
             return
         model = box["m"]
-    yield from _transcribe_stream(model, audio_path)
+    yield from _transcribe_stream(model, audio_path, purpose)
 
 
 @app.post("/transcribe")
@@ -382,7 +523,7 @@ def transcribe(req: TranscribeReq):
     if not os.path.exists(req.audio_path):
         raise HTTPException(status_code=400, detail=f"audio not found: {req.audio_path}")
     return StreamingResponse(
-        _transcribe_when_loaded(req.audio_path), media_type="application/x-ndjson"
+        _transcribe_when_loaded(req.audio_path, req.purpose), media_type="application/x-ndjson"
     )
 
 

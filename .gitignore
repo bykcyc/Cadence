@@ -6,6 +6,8 @@ screenshots/
 # Python ML venv (created via uv; multi-GB, machine-specific)
 ml/.venv/
 ml/__pycache__/
+ml/**/__pycache__/
+.pytest_cache/
 ml/_*
 .DS_Store
 .vite/

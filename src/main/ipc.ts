@@ -19,7 +19,7 @@ import {
   deleteMeeting,
   deleteMeetingPermanently
 } from './meetings'
-import { asrIdleChanged, getMlState, stopWorker } from './ml-manager'
+import { asrIdleChanged, getMlState, stopAsrWorker, stopDiarizationWorker, stopWorker } from './ml-manager'
 import { runTranscription } from './jobs/transcribe'
 import { runNotes } from './jobs/notes'
 import { isBusy } from './jobs/busy'
@@ -187,7 +187,9 @@ export function registerIpc(): void {
     if ('localApiEnabled' in patch || 'localApiPort' in patch) restartLocalApi()
     // Switching ASR device (cpu/gpu): stop the worker so the next transcription respawns the chosen one.
     if ('asrDevice' in patch) stopWorker()
+    else if ('asrModel' in patch || 'asrChunking' in patch || 'asrQuant' in patch) stopAsrWorker()
     else if ('asrIdleUnloadMin' in patch) asrIdleChanged()
+    if ('diarEngine' in patch) stopDiarizationWorker()
     if (
       'dictateHotkey' in patch ||
       'polishHotkey' in patch ||

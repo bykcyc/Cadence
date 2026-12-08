@@ -3,6 +3,7 @@ import { FolderOpen, Activity, Square, Copy, Trash2, ListFilter } from 'lucide-r
 import { useApp } from '../state/app'
 import { Button, Card, Spinner, Toggle } from '../components/ui'
 import { ModelPickerModal } from '../components/ModelPicker'
+import { ExperimentalEngines } from '../components/ExperimentalEngines'
 import { cn } from '../lib/cn'
 import { ipcErrorText } from '../lib/errors'
 import { startLevelMonitor, type LevelMonitor } from '../recorder/monitor'
@@ -1054,6 +1055,8 @@ export function SettingsScreen(): ReactNode {
             />
           </Row>
         </Section>
+
+        <ExperimentalEngines />
 
         <Section title={t('section.autoAfter')}>
           <Row label={t('field.autoTranscript')}>

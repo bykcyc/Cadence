@@ -21,8 +21,9 @@ import {
   isShuttingDown,
   workerTail
 } from '../ml-manager'
+import { asrEngineName, diarEngineName, type DiarEngine } from '@shared/asr-models'
+import { attributeWords, cleanDiarization, diarizationFailed, NEMOTRON_SLOTS } from '../diar-post'
 import {
-  assignSpeaker,
   formatRangesSec,
   groupTaggedWords,
   groupWords,
@@ -199,6 +200,71 @@ async function splitMeOthers(
   }
 }
 
+interface SpeakerJob {
+  meetingId: string
+  kind: JobKind
+  folder: string
+  asrWav: string
+  words: Word[]
+  numSpeakers?: number
+  mic: string | null | undefined
+  system: string | null | undefined
+  durationSec: number
+  hfToken: string
+  temps: string[]
+}
+
+/**
+ * Speakers of the words by an experimental engine (community-1 or Nemotron), through the shared path
+ * of diar-post.ts: the engine's turns are checked (no turn, or one over the whole file, is a failure),
+ * cleaned (pauses up to 1 s joined, speakers with under 8 s of speech merged, the chosen number of
+ * speakers applied by merging labels) and the words attributed. Nemotron hears only the meeting track
+ * when the two tracks split "me" from the others (track-speakers.ts): it then tells only the others
+ * apart, in its 8 slots. Throws on any failure: the caller falls back to pyannote 3.1.
+ */
+async function experimentalSpeakers(
+  engine: Exclude<DiarEngine, 'pyannote-3.1'>,
+  job: SpeakerJob
+): Promise<{ speakers: string[]; slotsFull: boolean; tracks: boolean }> {
+  const { meetingId, kind, folder, words } = job
+  let input = job.asrWav
+  let me: TrackLabel[] | null = null
+  if (engine === 'nemotron' && job.mic && job.system && words.length > 0) {
+    me = await splitMeOthers(meetingId, folder, job.mic, job.system, words, job.durationSec)
+    if (me) {
+      input = join(folder, '_diar_system16.wav')
+      job.temps.push(input)
+      await toMono16kWav(join(folder, job.system), input)
+    }
+  }
+  const dmsg = mt('job.diarizing')
+  progress(meetingId, kind, 'running', dmsg, 0)
+  const started = Date.now()
+  const diar = await diarizeAudio(
+    input,
+    job.hfToken,
+    // pyannote takes the number of speakers itself; Nemotron cannot, it is applied below.
+    engine === 'community-1' ? { numSpeakers: job.numSpeakers } : {},
+    (v) => progress(meetingId, kind, 'running', dmsg, v),
+    engine
+  )
+  const failed = diarizationFailed(diar.segments, job.durationSec)
+  if (failed) throw new Error(failed)
+  const clean = cleanDiarization(diar.segments, {
+    numSpeakers: job.numSpeakers,
+    slots: engine === 'nemotron' ? NEMOTRON_SLOTS : undefined
+  })
+  const norm = normalizeDiarSegments(clean.segments)
+  log(
+    'info',
+    `transcription (${kind}) for ${meetingId}: ${engine} found ${clean.rawSpeakers} speakers, ` +
+      `${norm.speakers.length} after merging, in ${Math.round((Date.now() - started) / 1000)} s` +
+      (me ? ', "me" from the tracks' : '') +
+      (clean.slotsFull ? `; all ${NEMOTRON_SLOTS} speaker slots taken` : '')
+  )
+  return { speakers: attributeWords(words, norm.segments, me), slotsFull: clean.slotsFull, tracks: me !== null }
+}
+
 /** Runs one transcription; true when it finished with a transcript. */
 async function transcribeNow(
   meetingId: string,
@@ -238,6 +304,9 @@ async function transcribeNow(
           // An older cache can't say whether chunks failed: reusing it could produce a transcript
           // with unmarked gaps. Recognizing again costs one full pass; the new cache is reused after.
           log('info', `transcription (${kind}) for ${meetingId}: the cached recognition is from an older version, recognizing again`)
+        } else if ((typeof cache?.asr === 'string' ? cache.asr : 'parakeet-v3') !== asrEngineName(settings)) {
+          // Recognized by another speech model or chunking (an experimental setting changed since).
+          log('info', `transcription (${kind}) for ${meetingId}: the cached recognition is from another speech engine, recognizing again`)
         } else if (Array.isArray(w) && w.length) {
           cachedWords = w as Word[]
           partial = normalizePartial(cache.partial)
@@ -288,7 +357,7 @@ async function transcribeNow(
       try {
         await writeFile(
           wordsCache,
-          JSON.stringify({ v: WORDS_CACHE_VERSION, words, ...(partial ? { partial } : {}) }),
+          JSON.stringify({ v: WORDS_CACHE_VERSION, asr: asrEngineName(settings), words, ...(partial ? { partial } : {}) }),
           'utf8'
         )
       } catch (e) {
@@ -315,22 +384,51 @@ async function transcribeNow(
     let segments: TranscriptSegment[]
     const usedSpeakers = new Set<string>()
     let tracksSplit = false
+    let diarName = diarEngineName('pyannote-3.1')
+    let slotsFull = false
 
     if (diarize) {
-      // Separate speakers by voice (pyannote) on the SAME mixed stream → who-said-what.
-      // No hard token requirement — once the gated model is cached it loads without one.
       if (!asrWav) throw new Error('no audio for diarization')
-      const hfToken = settings.hfToken
-      const dmsg = mt('job.diarizing')
-      progress(meetingId, kind, 'running', dmsg, 0)
-      const diar = await diarizeAudio(asrWav, hfToken ?? '', { numSpeakers }, (v) =>
-        progress(meetingId, kind, 'running', dmsg, v)
-      )
-      const { segments: normSegs, speakers } = normalizeDiarSegments(diar.segments)
-      if (speakers.length > 0) {
-        const tagged = words.map((w) => ({ ...w, speaker: assignSpeaker(w, normSegs) }))
-        segments = groupTaggedWords(tagged)
-        speakers.forEach((s) => usedSpeakers.add(s))
+      const engine: DiarEngine = settings.diarEngine ?? 'pyannote-3.1'
+      let speakers: string[] | null = null
+      if (engine !== 'pyannote-3.1') {
+        // An experimental engine; on any failure (or a result that cannot be right) pyannote 3.1
+        // runs instead, as before.
+        try {
+          const r = await experimentalSpeakers(engine, {
+            meetingId,
+            kind,
+            folder,
+            asrWav,
+            words,
+            numSpeakers,
+            mic,
+            system,
+            durationSec: meeting.durationSec,
+            hfToken: settings.hfToken ?? '',
+            temps
+          })
+          speakers = r.speakers
+          diarName = diarEngineName(engine) + (r.tracks ? ' + two tracks' : '')
+          slotsFull = r.slotsFull
+        } catch (e) {
+          log('warn', `transcription (${kind}) for ${meetingId}: speaker detection ${engine} failed, using pyannote 3.1:`, e instanceof Error ? e.message : String(e))
+        }
+      }
+      if (speakers === null) {
+        // Separate speakers by voice (pyannote 3.1) on the SAME mixed stream → who-said-what.
+        // No hard token requirement — once the gated model is cached it loads without one.
+        const dmsg = mt('job.diarizing')
+        progress(meetingId, kind, 'running', dmsg, 0)
+        const diar = await diarizeAudio(asrWav, settings.hfToken ?? '', { numSpeakers }, (v) =>
+          progress(meetingId, kind, 'running', dmsg, v)
+        )
+        const norm = normalizeDiarSegments(diar.segments)
+        speakers = norm.speakers.length ? attributeWords(words, norm.segments) : null
+      }
+      if (speakers) {
+        segments = groupTaggedWords(words.map((w, i) => ({ ...w, speaker: speakers[i] })))
+        segments.forEach((s) => usedSpeakers.add(s.speaker))
       } else {
         // Diarization found no speakers — fall back to a single chronological stream.
         segments = groupWords(words, 'speaker')
@@ -366,12 +464,13 @@ async function transcribeNow(
       durationSec: meeting.durationSec,
       diarized: diarize,
       engine: diarize
-        ? 'parakeet-v3 + pyannote (local)'
+        ? `${asrEngineName(settings)} + ${diarName} (local)`
         : tracksSplit
-          ? 'parakeet-v3 + two tracks (local)'
-          : 'parakeet-v3 (local)',
+          ? `${asrEngineName(settings)} + two tracks (local)`
+          : `${asrEngineName(settings)} (local)`,
       createdAt: new Date().toISOString(),
       ...(partial ? { partial } : {}),
+      ...(slotsFull ? { speakerSlotsFull: true } : {}),
       segments,
       text: segmentsToText(segments, labels)
     }

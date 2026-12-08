@@ -5,6 +5,7 @@
 import type { AppSettings, NotesProvider, PublicSettings, SecretSettingKey, SecretUpdate } from '@shared/types'
 import { cleanSecret } from '@shared/notes'
 import { MAX_CUSTOM_CONTEXT, MIN_CUSTOM_CONTEXT } from '@shared/llm'
+import { ASR_CHUNKINGS, ASR_MODEL_IDS, ASR_QUANTS, DIAR_ENGINES } from '@shared/asr-models'
 
 const SECRET_KEYS: readonly SecretSettingKey[] = ['notesApiKey', 'notesApiKeys', 'hfToken']
 const PROVIDERS: readonly NotesProvider[] = ['deepseek', 'openrouter', 'mistral', 'custom']
@@ -47,6 +48,10 @@ const NULLABLE: readonly string[] = ['micDeviceId', 'outputDeviceId']
 const CHOICES: Record<string, readonly string[]> = {
   theme: ['system', 'light', 'dark'],
   asrDevice: ['cpu', 'gpu'],
+  asrModel: ASR_MODEL_IDS,
+  asrChunking: ASR_CHUNKINGS,
+  asrQuant: ASR_QUANTS,
+  diarEngine: DIAR_ENGINES,
   notesProvider: PROVIDERS,
   overlayPosition: ['bottom', 'top'],
   dictationOutput: ['insert', 'clipboard']

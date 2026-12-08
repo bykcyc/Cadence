@@ -104,7 +104,7 @@ Electron + React + TypeScript + Tailwind (electron-vite, electron-builder) · NV
 - **Read-aloud** uses Microsoft **Edge** online neural voices via the community `edge-tts` client (intended for personal use; subject to Microsoft's terms).
 - **Meeting notes / dictation polish & translate** call the LLM provider you configure (DeepSeek by default) with your own API key.
 
-Cadence itself is MIT-licensed; the models and services above keep their own licenses/terms.
+Cadence itself is MIT-licensed; the models and services above keep their own licenses/terms. Experimental engines (GigaAM, Parakeet Ultra, pyannote community-1, Nemotron 3 Diarization) and their licenses and attributions are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## 🤝 Contributing
 
