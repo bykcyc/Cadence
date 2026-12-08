@@ -127,6 +127,23 @@ export const NO_REASONING = {
   chat_template_kwargs: { enable_thinking: false }
 } as const
 
+/** The fields that turn a model's thinking off at each provider, for the notes' second try after the
+ *  model thought without end (jobs/notes.ts). DeepSeek: thinking.type "disabled" (it wins over
+ *  reasoning_effort); OpenRouter: reasoning.effort "none"; Mistral: reasoning_effort "none" (models
+ *  that always think, such as Mistral Large 4, refuse it with a 400); a custom server: NO_REASONING. */
+export function noReasoningFields(provider: NotesProvider): Record<string, unknown> {
+  switch (provider) {
+    case 'deepseek':
+      return { thinking: { type: 'disabled' } }
+    case 'openrouter':
+      return { reasoning: { effort: 'none' } }
+    case 'mistral':
+      return { reasoning_effort: 'none' }
+    default:
+      return { ...NO_REASONING }
+  }
+}
+
 export interface ChatOptions {
   temperature?: number
   system?: string

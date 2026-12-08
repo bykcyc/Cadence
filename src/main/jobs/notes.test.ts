@@ -204,3 +204,115 @@ describe('runNotes with a custom OpenAI-compatible server', () => {
     expect(requests).toHaveLength(0)
   })
 })
+
+describe('runNotes and a model that thinks without end', () => {
+  const think = (field: 'reasoning' | 'reasoning_content', text: string): string =>
+    data({ choices: [{ delta: { content: '', [field]: text } }] })
+  const loop = (field: 'reasoning' | 'reasoning_content', chunks: number, size = 1000): string =>
+    Array.from({ length: chunks }, () => think(field, 'step '.repeat(size / 5))).join('')
+  const notesReply = (): string => NOTES.map((p) => delta(p)).join('') + delta('', 'stop') + 'data: [DONE]\n\n'
+  /** Serves the replies in turn, one per request. */
+  function serveInTurn(...bodies: (() => Response)[]): void {
+    let i = 0
+    serve(() => bodies[Math.min(i++, bodies.length - 1)]())
+  }
+  const messages = (): string[] =>
+    h.events
+      .filter((e) => e.channel === IPC.jobProgressEvent)
+      .map((e) => (e.payload as { message: string }).message)
+
+  it('stops thinking past the guard and asks once more with the thinking off (DeepSeek)', async () => {
+    serveInTurn(() => streamed(loop('reasoning_content', 95) + notesReply(), 4096), () => streamed(notesReply()))
+    await runNotes(ID)
+    expect(requests).toHaveLength(2)
+    expect(requests[0].body).not.toHaveProperty('thinking')
+    expect(requests[1].body).toMatchObject({ thinking: { type: 'disabled' } })
+    expect(readFileSync(notesFile(), 'utf8')).toBe(NOTES.join('').trim())
+    expect(messages()).toContain(translate('en', 'notes.thinking'))
+    expect(messages()).toContain(translate('en', 'notes.retryNoReasoning'))
+    const logged = h.logged.join('\n')
+    expect(logged).toMatch(/thinking ran past the guard \(\d+ characters of thinking/)
+    expect(logged).not.toContain('step')
+  })
+
+  it('turns the thinking off the OpenRouter way', async () => {
+    h.settings = { ...h.settings, notesProvider: 'openrouter', notesApiKeys: { openrouter: 'sk-or-test-0000FFFF' }, notesModels: { openrouter: 'deepseek/deepseek-v4.1-flash-1017' } }
+    serveInTurn(() => streamed(loop('reasoning', 95), 4096), () => streamed(notesReply()))
+    await runNotes(ID)
+    expect(requests[0].body).not.toHaveProperty('reasoning')
+    expect(requests[1].body).toMatchObject({ reasoning: { effort: 'none' } })
+    expect(h.meeting.artifacts.notes.status).toBe('done')
+  })
+
+  it('stops thinking that goes on for over 4 minutes', async () => {
+    let now = 0
+    vi.spyOn(Date, 'now').mockImplementation(() => (now += 30_000))
+    try {
+      serveInTurn(() => streamed(loop('reasoning_content', 20, 100), 64), () => streamed(notesReply()))
+      await runNotes(ID)
+    } finally {
+      vi.restoreAllMocks()
+    }
+    expect(requests).toHaveLength(2)
+    expect(h.meeting.artifacts.notes.status).toBe('done')
+  })
+
+  it('asks once more when the whole output limit went on thinking', async () => {
+    serveInTurn(
+      () => streamed(loop('reasoning_content', 3) + delta('', 'length') + 'data: [DONE]\n\n'),
+      () => streamed(notesReply())
+    )
+    await runNotes(ID)
+    expect(requests).toHaveLength(2)
+    expect(h.meeting.artifacts.notes).toMatchObject({ status: 'done' })
+    expect(h.meeting.artifacts.notes).not.toHaveProperty('truncated')
+    expect(h.logged.join('\n')).toContain('the output limit went on thinking')
+  })
+
+  it('does not ask again after normal thinking and an answer', async () => {
+    serve(() => streamed(loop('reasoning_content', 20) + notesReply(), 4096))
+    await runNotes(ID)
+    expect(requests).toHaveLength(1)
+    expect(readFileSync(notesFile(), 'utf8')).toBe(NOTES.join('').trim())
+  })
+
+  it('gives up when the second try thinks without end too', async () => {
+    serve(() => streamed(loop('reasoning_content', 95), 4096))
+    await runNotes(ID)
+    expect(requests).toHaveLength(2)
+    expect(existsSync(notesFile())).toBe(false)
+    expect(h.meeting.artifacts.notes).toMatchObject({
+      status: 'error',
+      error: translate('en', 'notes.errOverthinking', { provider: 'DeepSeek' })
+    })
+  })
+
+  it('keeps the cut-off error when the second try is cut off without notes too', async () => {
+    serve(() => streamed(loop('reasoning_content', 2) + delta('', 'length') + 'data: [DONE]\n\n'))
+    await runNotes(ID)
+    expect(requests).toHaveLength(2)
+    expect(h.meeting.artifacts.notes).toMatchObject({
+      status: 'error',
+      error: translate('en', 'llm.errTruncated', { provider: 'DeepSeek' })
+    })
+  })
+
+  it('says the model thought too long when the provider refuses the switch', async () => {
+    serveInTurn(
+      () => streamed(loop('reasoning_content', 95), 4096),
+      () => new Response('{"error":{"message":"reasoning_effort none is not supported"}}', { status: 400 })
+    )
+    await runNotes(ID)
+    expect(h.meeting.artifacts.notes.error).toBe(translate('en', 'notes.errOverthinking', { provider: 'DeepSeek' }))
+  })
+
+  it('counts thinking in <think> tags of a custom server', async () => {
+    h.settings = { ...h.settings, notesProvider: 'custom', notesModels: { custom: 'qwen3:8b' }, notesApiKeys: {}, customLlmUrl: 'http://localhost:11434', customLlmContext: 32768 }
+    const tagged = delta('<think>') + Array.from({ length: 95 }, () => delta('step '.repeat(200))).join('')
+    serveInTurn(() => streamed(tagged, 4096), () => streamed(notesReply()))
+    await runNotes(ID)
+    expect(requests).toHaveLength(2)
+    expect(requests[1].body).toMatchObject({ reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } })
+    expect(readFileSync(notesFile(), 'utf8')).toBe(NOTES.join('').trim())
+  })
+})

@@ -17,6 +17,26 @@ export function contentText(content: unknown): string {
     .join('')
 }
 
+/** How many characters of thinking a streamed delta carries: `reasoning` (OpenRouter),
+ *  `reasoning_content` (DeepSeek, llama.cpp, vLLM; counted only when there is no `reasoning`, as a
+ *  provider may send both), and Mistral's thinking chunks in a content list. 0 for anything else. */
+export function reasoningLength(delta: unknown): number {
+  if (!delta || typeof delta !== 'object') return 0
+  const d = delta as { reasoning?: unknown; reasoning_content?: unknown; content?: unknown }
+  let n = 0
+  if (typeof d.reasoning === 'string') n += d.reasoning.length
+  else if (typeof d.reasoning_content === 'string') n += d.reasoning_content.length
+  if (Array.isArray(d.content)) {
+    for (const c of d.content) {
+      const chunk = c && typeof c === 'object' ? (c as { type?: unknown; thinking?: unknown }) : null
+      if (chunk?.type !== 'thinking') continue
+      if (typeof chunk.thinking === 'string') n += chunk.thinking.length
+      else n += contentText(chunk.thinking).length // a list of {type:'text', text}
+    }
+  }
+  return n
+}
+
 /** The answer without the thinking a local model may put in front of it as text: a leading
  *  <think>...</think> block (Qwen 3, DeepSeek R1 and their kin on a server that does not split it
  *  off), or everything up to a lone </think> (templates that open the block in the prompt). A reply
@@ -37,6 +57,8 @@ export type SseLine =
   /** "data: [DONE]": the reply is complete. */
   | { kind: 'done' }
   | { kind: 'text'; text: string }
+  /** A chunk of the model's thinking and no answer text: `chars` characters of it. */
+  | { kind: 'reasoning'; chars: number }
   /** A chunk with a finish_reason (and maybe the last piece of text): the model has stopped. */
   | { kind: 'finish'; text: string; finish: string }
   /** The provider reported a failure inside the stream; the text received so far is cut off. */
@@ -59,7 +81,9 @@ export function readSseLine(provider: string, raw: string): SseLine {
   const text = contentText(choice?.delta?.content)
   const finish = choice?.finish_reason
   if (typeof finish === 'string' && finish) return { kind: 'finish', text, finish }
-  return text ? { kind: 'text', text } : { kind: 'skip' }
+  if (text) return { kind: 'text', text }
+  const chars = reasoningLength(choice?.delta)
+  return chars ? { kind: 'reasoning', chars } : { kind: 'skip' }
 }
 
 /** How a streamed reply ended. 'complete': with [DONE] or a finish_reason such as "stop" (a few
@@ -80,6 +104,8 @@ export class SseReader {
   finish: string | null = null
   /** "data: [DONE]" has come: nothing after it is read. */
   done = false
+  /** Characters of thinking the provider streamed apart from the answer (reasoningLength). */
+  reasoningChars = 0
   private buffer = ''
 
   constructor(private readonly provider: string) {}
@@ -119,6 +145,7 @@ export class SseReader {
         return null
       }
       if (item.kind === 'failure') return item.failure
+      if (item.kind === 'reasoning') this.reasoningChars += item.chars
       if (item.kind === 'text' || item.kind === 'finish') this.text += item.text
       if (item.kind === 'finish') this.finish = item.finish
     }

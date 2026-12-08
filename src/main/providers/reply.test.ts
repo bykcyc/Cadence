@@ -57,7 +57,10 @@ describe('readSseLine (one line of a streamed reply)', () => {
     })
   })
   it("reads the answer text of Mistral's list chunks, and skips the thinking", () => {
-    expect(readSseLine('mistral', data({ choices: [{ delta: { content: [THINK] } }] }))).toEqual({ kind: 'skip' })
+    expect(readSseLine('mistral', data({ choices: [{ delta: { content: [THINK] } }] }))).toEqual({
+      kind: 'reasoning',
+      chars: 'plan the notes'.length
+    })
     // The transition chunk: the closing thinking chunk and the first text chunk in one list.
     const transition = { choices: [{ delta: { content: [THINK, { type: 'text', text: '## Summary' }] } }] }
     expect(readSseLine('mistral', data(transition))).toEqual({ kind: 'text', text: '## Summary' })

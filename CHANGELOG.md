@@ -4,6 +4,19 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-08
+
+### Fixed
+- **Notes no longer hang on a model that thinks without end.** On a long meeting DeepSeek V4.1 Flash
+  could think in a loop for 7 minutes (100,000-130,000 tokens, paid) and stop at its output limit
+  without a word of notes. While no answer text has come, the thinking may now run to about 90,000
+  characters or 4 minutes from its first piece; past that, or when the whole output limit went on
+  thinking, the notes are asked for once more with the thinking off (DeepSeek thinking.type
+  "disabled", OpenRouter reasoning.effort "none", Mistral and custom servers reasoning_effort
+  "none"). If that fails too, the error says the model thought too long (or that the reply was cut
+  off). While the model thinks, the notes show "The model is thinking" instead of 0 %. main.log gets
+  one line with the size and time of the thinking, never its text.
+
 ## [0.4.2] - 2026-12-08
 
 ### Fixed
