@@ -4,9 +4,10 @@
 
 import type { AppSettings, NotesProvider, PublicSettings, SecretSettingKey, SecretUpdate } from '@shared/types'
 import { cleanSecret } from '@shared/notes'
+import { MAX_CUSTOM_CONTEXT, MIN_CUSTOM_CONTEXT } from '@shared/llm'
 
 const SECRET_KEYS: readonly SecretSettingKey[] = ['notesApiKey', 'notesApiKeys', 'hfToken']
-const PROVIDERS: readonly NotesProvider[] = ['deepseek', 'openrouter', 'mistral']
+const PROVIDERS: readonly NotesProvider[] = ['deepseek', 'openrouter', 'mistral', 'custom']
 
 /** The last 4 characters of a secret, to tell which one is set: '' for one shorter than 12 (its last
  *  4 would give away too much of it), null when none is set. */
@@ -69,6 +70,10 @@ function isHotkeyBinding(v: unknown): boolean {
 function fits(key: string, v: unknown, now: unknown): boolean {
   if (v === null) return NULLABLE.includes(key)
   if (key === 'localApiPort') return isValidPort(v)
+  if (key === 'customLlmContext') {
+    return typeof v === 'number' && Number.isInteger(v) && v >= MIN_CUSTOM_CONTEXT && v <= MAX_CUSTOM_CONTEXT
+  }
+  if (key === 'customLlmUrl') return typeof v === 'string' && v.length <= 2000
   if (key === 'asrIdleUnloadMin') return typeof v === 'number' && ASR_IDLE_CHOICES.includes(v)
   if (HOTKEYS.includes(key)) return isHotkeyBinding(v)
   if (CHOICES[key]) return typeof v === 'string' && CHOICES[key].includes(v)

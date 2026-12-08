@@ -178,6 +178,27 @@ export function replyFailure(provider: string, reply: unknown): ReplyFailure | n
   return null
 }
 
+// finish_reason values that mean the model stopped because it ran out of room, not because the answer
+// was complete: its output limit (max_tokens, or the server's own), or Mistral's "model_length" (the
+// context is full). The text before it is real but its end is missing.
+const CUT_OFF = new Set(['length', 'model_length', 'max_tokens'])
+
+/** True for a finish_reason that says the reply was cut off at a length limit. */
+export function isCutOff(finish: unknown): boolean {
+  return typeof finish === 'string' && CUT_OFF.has(finish)
+}
+
+/** Message for a reply cut off at the model's output limit (finish_reason "length"). */
+export function truncatedText(provider: string): ErrorText {
+  return { key: 'llm.errTruncated', vars: { provider: providerLabel(provider) } }
+}
+
+/** Message for a streamed reply that ended without its end mark ([DONE] or a finish_reason): the
+ *  connection broke, or the server stopped, in the middle of the answer. */
+export function incompleteText(provider: string): ErrorText {
+  return { key: 'llm.errIncomplete', vars: { provider: providerLabel(provider) } }
+}
+
 // OpenRouter's moderation error quotes the flagged part of the user's text in this field.
 const FLAGGED_INPUT = /("flagged_input"\s*:\s*)"(?:[^"\\]|\\.)*"/g
 
@@ -193,7 +214,9 @@ export function logSafeBody(body: string, max = 500): string {
 export function captionKey(key: string): string {
   if (key === 'llm.errBalance') return 'llm.capBalance'
   if (key === 'llm.errAuth') return 'llm.capAuth'
-  if (key === 'llm.errNetwork') return 'llm.capNetwork'
+  if (key === 'llm.errNetwork' || key === 'llm.errNetworkCustom') return 'llm.capNetwork'
+  if (key === 'llm.errTruncated' || key === 'llm.errIncomplete') return 'llm.capTruncated'
+  if (key === 'llm.errContext') return 'llm.capContext'
   if (key === 'llm.errFiltered') return 'llm.capFiltered'
   return 'llm.capRaw'
 }
@@ -222,7 +245,9 @@ export function requestErrorText(provider: string, e: unknown): ErrorText | null
     return { key: 'llm.errTimeout', vars: {} }
   }
   if (NETWORK_CODES.test(code) || (name === 'TypeError' && /fetch failed|terminated/i.test(message))) {
-    return { key: 'llm.errNetwork', vars: { provider: providerLabel(provider) } }
+    // A server of the user's own (custom provider, named by its host) is not on the internet.
+    const key = LABELS[provider] ? 'llm.errNetwork' : 'llm.errNetworkCustom'
+    return { key, vars: { provider: providerLabel(provider) } }
   }
   return null
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { AppProvider, useApp } from './state/app'
+import { AppProvider, useT, useSettings } from './state/app'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { CaptureAlerts } from './components/CaptureAlerts'
@@ -8,7 +8,8 @@ import { SettingsScreen } from './screens/Settings'
 import type { View } from './types'
 
 function Welcome(): ReactNode {
-  const { settings, updateSettings, t } = useApp()
+  const { settings, updateSettings } = useSettings()
+  const { t } = useT()
   if (!settings || settings.onboardingDone) return null
   return (
     <div className="app-no-drag fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-sm">

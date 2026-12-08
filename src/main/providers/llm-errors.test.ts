@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
+  incompleteText,
+  isCutOff,
+  truncatedText,
   captionKey,
   describeRequestError,
   errorCode,
@@ -344,5 +347,25 @@ describe('every message exists and fills all of its placeholders', () => {
         expect(out, `${locale}.${t.key}`).not.toMatch(/\{\w+\}/)
       }
     }
+  })
+})
+
+describe('cut-off and incomplete replies', () => {
+  it('knows the finish_reasons of a length limit', () => {
+    for (const f of ['length', 'model_length', 'max_tokens']) expect(isCutOff(f), f).toBe(true)
+    for (const f of ['stop', 'tool_calls', 'content_filter', '', null, undefined, 5]) expect(isCutOff(f), String(f)).toBe(false)
+  })
+  it('gives each its message and the overlay caption', () => {
+    expect(truncatedText('deepseek')).toEqual({ key: 'llm.errTruncated', vars: { provider: 'DeepSeek' } })
+    expect(incompleteText('localhost:11434')).toEqual({ key: 'llm.errIncomplete', vars: { provider: 'localhost:11434' } })
+    expect(captionKey('llm.errTruncated')).toBe('llm.capTruncated')
+    expect(captionKey('llm.errIncomplete')).toBe('llm.capTruncated')
+    expect(captionKey('llm.errContext')).toBe('llm.capContext')
+    expect(captionKey('llm.errNetworkCustom')).toBe('llm.capNetwork')
+  })
+  it("says a custom server is not reachable, without blaming the user's internet", () => {
+    const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })
+    expect(requestErrorText('localhost:11434', refused)).toEqual({ key: 'llm.errNetworkCustom', vars: { provider: 'localhost:11434' } })
+    expect(requestErrorText('openrouter', refused)?.key).toBe('llm.errNetwork')
   })
 })

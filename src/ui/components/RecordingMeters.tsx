@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { meterFraction } from '@shared/capture-alerts'
-import { useApp } from '../state/app'
+import { useT, useRecording } from '../state/app'
 import { useCaptureAlerts, useLiveLevels } from '../state/capture'
 import { cn } from '../lib/cn'
 
@@ -32,7 +32,8 @@ function Meter({ label, value, warn }: { label: string; value: number; warn: boo
  *  silent track. The label turns amber while that track has a warning, and both do while the audio
  *  is no longer being saved (the levels still move: they come from the devices, not the files). */
 export function RecordingMeters(): ReactNode {
-  const { recording, t } = useApp()
+  const recording = useRecording()
+  const { t } = useT()
   const live = recording.status === 'starting' || recording.status === 'recording'
   const levels = useLiveLevels(live)
   const alerts = useCaptureAlerts()

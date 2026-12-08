@@ -24,7 +24,8 @@ export function hasApiKey(s: Pick<PublicSettings, 'notesProvider' | 'notesApiKey
 export const DEFAULT_MODELS: Record<NotesProvider, string> = {
   deepseek: 'deepseek-flash',
   openrouter: '',
-  mistral: 'mistral-large-latest'
+  mistral: 'mistral-large-latest',
+  custom: ''
 }
 
 /** The model for the currently-selected provider (per-provider storage, with a sensible default). */

@@ -3,7 +3,7 @@ import { AudioLines, Settings as SettingsIcon } from 'lucide-react'
 import { RecordButton } from './RecordButton'
 import { RecordingMeters } from './RecordingMeters'
 import { cn } from '../lib/cn'
-import { useApp } from '../state/app'
+import { useT } from '../state/app'
 import { DONATE_URL } from '@shared/links'
 import type { View } from '../types'
 
@@ -13,7 +13,7 @@ const navItems: { id: View; labelKey: string; icon: ReactNode }[] = [
 ]
 
 export function Sidebar({ view, onView }: { view: View; onView: (v: View) => void }): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   return (
     <aside className="flex w-60 shrink-0 flex-col gap-4 border-r border-neutral-200/70 bg-neutral-100/40 p-4 dark:border-neutral-800 dark:bg-neutral-900/40">
       <div className="flex flex-col gap-2">

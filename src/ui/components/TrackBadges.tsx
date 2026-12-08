@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { AlertCircle } from 'lucide-react'
 import type { Meeting } from '@shared/types'
-import { useApp } from '../state/app'
+import { useT } from '../state/app'
 import { badgeTip, trackBadges } from '../lib/track-badges'
 import { Badge } from './ui'
 
@@ -10,7 +10,7 @@ import { Badge } from './ui'
  *  file could not be written further during the recording ('Mic cut off at 5:00', or 'Mic dropped
  *  out' when it came back). Nothing for healthy recordings. */
 export function TrackBadges({ meeting }: { meeting: Meeting }): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   const badges = trackBadges(meeting.audio?.tracks)
   if (badges.length === 0) return null
   return (

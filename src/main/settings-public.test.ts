@@ -193,3 +193,25 @@ describe('secretPatch', () => {
     }
   })
 })
+
+describe('the custom OpenAI-compatible provider', () => {
+  it('is a provider the window may choose, with an optional key stored like the others', () => {
+    expect(sanitizeSettingsPatch({ notesProvider: 'custom' }, settings()).patch).toEqual({ notesProvider: 'custom' })
+    const patch = secretPatch(settings(), { kind: 'apiKey', provider: 'custom', value: ' local-test-key-00000000FFFF ' })
+    expect(patch).toEqual({ notesApiKeys: { deepseek: KEY_A, openrouter: KEY_B, custom: 'local-test-key-00000000FFFF' } })
+    const pub = toPublicSettings(settings({ notesApiKeys: { custom: 'local-test-key-00000000FFFF' } }))
+    expect(pub.notesApiKeyTails).toEqual({ custom: 'FFFF' })
+    expect(JSON.stringify(pub)).not.toContain('local-test-key')
+  })
+  it('takes a server address and a context within its range only', () => {
+    const now = settings({ customLlmUrl: '', customLlmContext: 4096 })
+    expect(sanitizeSettingsPatch({ customLlmUrl: 'http://localhost:11434/v1', customLlmContext: 32768 }, now).patch).toEqual({
+      customLlmUrl: 'http://localhost:11434/v1',
+      customLlmContext: 32768
+    })
+    for (const bad of [512, 4096.5, -1, '8192', 3_000_000]) {
+      expect(sanitizeSettingsPatch({ customLlmContext: bad }, now).dropped, String(bad)).toEqual(['customLlmContext'])
+    }
+    expect(sanitizeSettingsPatch({ customLlmUrl: 'x'.repeat(2001) }, now).dropped).toEqual(['customLlmUrl'])
+  })
+})

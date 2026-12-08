@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   AudioLines,
   ChevronLeft,
@@ -25,14 +25,26 @@ import type {
   TranscriptPartial,
   TranscriptSegment
 } from '@shared/types'
-import { currentModel, hasApiKey } from '@shared/notes'
-import { useApp, jobKey } from '../state/app'
+import { currentModel } from '@shared/notes'
+import { keyReady } from '@shared/llm'
+import {
+  jobKey,
+  useActions,
+  useJobs,
+  useLiveRecording,
+  useMeetings,
+  useMl,
+  useSettings,
+  useT
+} from '../state/app'
 import { formatDuration, formatDateTime, formatRelativeDay, formatTime, formatTimeRanges } from '../lib/format'
 import { mediaUrl } from '../lib/media'
 import { cn } from '../lib/cn'
 import { ipcErrorText } from '../lib/errors'
 import { Badge, Button, Card, IconButton, Spinner, Toggle } from '../components/ui'
 import { TrackBadges } from '../components/TrackBadges'
+import { VirtualList } from '../components/VirtualList'
+import { activeSegment, estimateRowHeight } from '../lib/virtual'
 
 /** A job that is running or waiting in the (one-at-a-time) ML queue. */
 function isBusy(status: string | undefined): boolean {
@@ -49,7 +61,8 @@ function jobBusy(job: { status: string } | undefined, stored: string): boolean {
 /** This meeting is the recording that is running or being saved: Delete, Transcribe and Rename stay
  *  off until it is saved (main refuses them too). */
 function useLive(meeting: Meeting): boolean {
-  const { recording } = useApp()
+  // Only which meeting is live: the recording's timer does not re-render the meeting screen.
+  const recording = useLiveRecording()
   return recording.status !== 'idle' && recording.meetingId === meeting.id
 }
 
@@ -65,7 +78,7 @@ function readErrorText(meeting: Meeting, t: (key: string, vars?: Record<string, 
  *  running or being saved, or its meeting.json cannot be read (main refuses both too). Delete and
  *  Open folder stay available for an unreadable one. */
 function useEditBlock(meeting: Meeting): string | null {
-  const { t } = useApp()
+  const { t } = useT()
   const live = useLive(meeting)
   if (live) return t('tip.live')
   return readErrorText(meeting, t)
@@ -82,7 +95,7 @@ function useTitleEditor(meeting: Meeting): {
   save: () => Promise<void>
   cancel: () => void
 } {
-  const { refreshMeetings } = useApp()
+  const { refreshMeetings } = useMeetings()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(meeting.title)
   const from = useRef(meeting.title)
@@ -117,7 +130,7 @@ function useTitleEditor(meeting: Meeting): {
 /** A job works on this meeting (transcript, speakers, notes or title, queued or running): Delete
  *  stays off until it ends (main refuses it too). */
 function useJobsBusy(meeting: Meeting): boolean {
-  const { jobs } = useApp()
+  const jobs = useJobs()
   return (['transcript', 'diarizedTranscript', 'notes', 'title'] as const).some((k) =>
     jobBusy(jobs[jobKey(meeting.id, k)], k === 'title' ? 'none' : meeting.artifacts[k].status)
   )
@@ -126,7 +139,8 @@ function useJobsBusy(meeting: Meeting): boolean {
 /** Marks next to a title: "auto" when the language model made it, a warning when meeting.json cannot
  *  be read, a spinner while a title is being made. */
 function TitleMarks({ meeting }: { meeting: Meeting }): ReactNode {
-  const { jobs, t } = useApp()
+  const jobs = useJobs()
+  const { t } = useT()
   const making = jobBusy(jobs[jobKey(meeting.id, 'title')], 'none')
   return (
     <>
@@ -155,7 +169,10 @@ function TitleMarks({ meeting }: { meeting: Meeting }): ReactNode {
 /** "Make the title again" (with the language model, also over a title typed by the user). An error
  *  is shown in the button's tooltip and next to it until the next try. */
 function RegenerateTitle({ meeting, compact }: { meeting: Meeting; compact?: boolean }): ReactNode {
-  const { jobs, settings, refreshMeetings, t } = useApp()
+  const jobs = useJobs()
+  const { settings } = useSettings()
+  const { refreshMeetings } = useMeetings()
+  const { t } = useT()
   const [error, setError] = useState<string | null>(null)
   const blocked = useEditBlock(meeting)
   const making = jobBusy(jobs[jobKey(meeting.id, 'title')], 'none')
@@ -163,7 +180,7 @@ function RegenerateTitle({ meeting, compact }: { meeting: Meeting; compact?: boo
     meeting.artifacts.transcript.status === 'done' ||
     meeting.artifacts.diarizedTranscript.status === 'done' ||
     meeting.artifacts.notes.status === 'done'
-  const keyMissing = !(settings && hasApiKey(settings))
+  const keyMissing = !(settings && keyReady(settings))
   const disabled = blocked !== null || making || !hasText || keyMissing
   const tip = blocked
     ? blocked
@@ -207,7 +224,7 @@ function meetingIdFromHash(): string | null {
 }
 
 export function MeetingsScreen(): ReactNode {
-  const { meetings, loading } = useApp()
+  const { meetings, loading } = useMeetings()
   const [selectedId, setSelectedId] = useState<string | null>(meetingIdFromHash)
   // Deep-link support (used for automated screenshots; harmless otherwise).
   useEffect(() => {
@@ -227,7 +244,10 @@ export function MeetingsScreen(): ReactNode {
 }
 
 function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
-  const { runTranscription, runNotes, jobs, settings, t } = useApp()
+  const { runTranscription, runNotes } = useActions()
+  const jobs = useJobs()
+  const { settings } = useSettings()
+  const { t } = useT()
   const blocked = useEditBlock(meeting)
   const hasTranscript =
     meeting.artifacts.transcript.status === 'done' ||
@@ -324,7 +344,7 @@ function MeetingList({
   loading: boolean
   onOpen: (id: string) => void
 }): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   const [filter, setFilter] = useState<Filter>('all')
   const filtered = meetings.filter((m) =>
     filter === 'all' ? true : filter === 'processed' ? m.processed : !m.processed
@@ -390,7 +410,7 @@ function MeetingList({
 }
 
 function EmptyState(): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   return (
     <div className="flex h-full flex-col items-center justify-center text-center">
       <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-accent-50 text-accent-500 dark:bg-accent-500/15">
@@ -405,7 +425,8 @@ function EmptyState(): ReactNode {
 }
 
 function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void }): ReactNode {
-  const { refreshMeetings, t } = useApp()
+  const { refreshMeetings } = useMeetings()
+  const { t } = useT()
   const { editing, draft, setDraft, start, save, cancel } = useTitleEditor(meeting)
   const live = useLive(meeting)
   const blocked = useEditBlock(meeting)
@@ -544,7 +565,7 @@ function releaseAudioHandles(): void {
 }
 
 function AudioPlayer({ meeting }: { meeting: Meeting }): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   const tracks = [
     meeting.audio.mixed && { key: 'mixed', label: t('audio.mix'), file: meeting.audio.mixed },
     meeting.audio.mic && { key: 'mic', label: t('audio.mic'), file: meeting.audio.mic },
@@ -604,7 +625,8 @@ function AudioPlayer({ meeting }: { meeting: Meeting }): ReactNode {
 }
 
 function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => void }): ReactNode {
-  const { refreshMeetings, t } = useApp()
+  const { refreshMeetings } = useMeetings()
+  const { t } = useT()
   const { editing, draft, setDraft, start, save, cancel } = useTitleEditor(meeting)
   const live = useLive(meeting)
   const blocked = useEditBlock(meeting)
@@ -691,7 +713,7 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
   )
 }
 
-function MiniMarkdown({ text }: { text: string }): ReactNode {
+const MiniMarkdown = memo(function MiniMarkdown({ text }: { text: string }): ReactNode {
   const lines = text.split(/\r?\n/)
   const inline = (s: string): ReactNode => {
     const parts = s.split(/(\*\*[^*]+\*\*)/g)
@@ -728,10 +750,13 @@ function MiniMarkdown({ text }: { text: string }): ReactNode {
       })}
     </div>
   )
-}
+})
 
 function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
-  const { runNotes, jobs, settings, t } = useApp()
+  const { runNotes } = useActions()
+  const jobs = useJobs()
+  const { settings } = useSettings()
+  const { t } = useT()
   const blocked = useEditBlock(meeting)
   const [notes, setNotes] = useState<string | null>(null)
   const n = meeting.artifacts.notes
@@ -770,7 +795,7 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
               ? blocked
               : !hasTranscript
                 ? t('tip.needTranscript')
-                : !(settings && hasApiKey(settings))
+                : !(settings && keyReady(settings))
                   ? t('notes.needApiKey')
                   : ''
           }
@@ -807,7 +832,15 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
           <span>{n.error ?? job?.message ?? t('common.error')}</span>
         </div>
       ) : notes ? (
-        <MiniMarkdown text={notes} />
+        <>
+          {n.truncated === true && (
+            <div className="mb-3 flex items-start gap-2 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-700 dark:bg-amber-500/15 dark:text-amber-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{t('notes.truncated')}</span>
+            </div>
+          )}
+          <MiniMarkdown text={notes} />
+        </>
       ) : (
         <p className="py-4 text-sm text-neutral-500">
           {hasTranscript ? t('notes.empty') : t('notes.needTranscript')}
@@ -818,7 +851,9 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
 }
 
 function MlBanner(): ReactNode {
-  const { ml, settings, t } = useApp()
+  const ml = useMl()
+  const { settings } = useSettings()
+  const { t } = useT()
   if (ml.status === 'setup' || ml.status === 'starting') {
     return (
       <div className="mb-4 flex items-center gap-3 rounded-xl bg-accent-50 px-4 py-3 text-sm text-accent-700 dark:bg-accent-500/15 dark:text-accent-100">
@@ -848,7 +883,7 @@ function MlBanner(): ReactNode {
 }
 
 function SpeakerChips({ meeting, speakers }: { meeting: Meeting; speakers: string[] }): ReactNode {
-  const { refreshMeetings } = useApp()
+  const { refreshMeetings } = useMeetings()
   const blocked = useEditBlock(meeting)
   const [editing, setEditing] = useState<string | null>(null)
   const [value, setValue] = useState('')
@@ -923,39 +958,165 @@ function playFrom(sec: number): void {
   player.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
 
+/** The segment of the transcript the meeting's player is at now, or -1: follows the player's
+ *  position (timeupdate, a few times a second, and seeks), but re-renders only when the segment
+ *  changes. The player is found by its data-meeting-player mark, so a switch of track is followed. */
+function usePlayingSegment(starts: Float64Array, ends: Float64Array): number {
+  const [index, setIndex] = useState(-1)
+  useEffect(() => {
+    const onTime = (e: Event): void => {
+      const el = e.target
+      if (!(el instanceof HTMLAudioElement) || !el.matches('audio[data-meeting-player]')) return
+      // A player without a source (released before a delete) is at no segment.
+      const at = el.currentSrc ? activeSegment(starts, ends, el.currentTime) : -1
+      setIndex(at)
+    }
+    // Media events do not bubble, but a listener on the document in the capture phase gets them.
+    const events = ['timeupdate', 'seeked', 'loadedmetadata', 'emptied'] as const
+    for (const ev of events) document.addEventListener(ev, onTime, true)
+    const player = document.querySelector<HTMLAudioElement>('audio[data-meeting-player]')
+    if (player?.currentSrc && player.currentTime > 0) setIndex(activeSegment(starts, ends, player.currentTime))
+    return () => {
+      for (const ev of events) document.removeEventListener(ev, onTime, true)
+    }
+  }, [starts, ends])
+  return index
+}
+
+/** One segment of the transcript: memoized, so the rows on screen re-render only when their own
+ *  props change (the playing mark moves, a speaker is renamed). */
+const TranscriptRow = memo(function TranscriptRow({
+  seg,
+  label,
+  single,
+  playing,
+  playTitle
+}: {
+  seg: TranscriptSegment
+  label: string
+  single: boolean
+  playing: boolean
+  playTitle: string
+}): ReactNode {
+  return (
+    <div className="pb-3">
+      <div
+        className={cn(
+          'flex gap-3 rounded-lg transition-colors',
+          playing && 'bg-accent-50 ring-1 ring-accent-200 dark:bg-accent-500/10 dark:ring-accent-500/30'
+        )}
+        aria-current={playing ? 'true' : undefined}
+      >
+        <div className="w-28 shrink-0 pt-0.5 text-right">
+          {!single && (
+            <div className="truncate text-xs font-medium" style={{ color: speakerColor(seg.speaker) }}>
+              {label}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => playFrom(seg.start)}
+            title={playTitle}
+            className="text-[11px] tabular-nums text-neutral-400 hover:text-accent-500 hover:underline"
+          >
+            {formatDuration(seg.start)}
+          </button>
+        </div>
+        <div className="min-w-0 flex-1 break-words text-sm leading-relaxed text-neutral-800 dark:text-neutral-100">
+          {seg.text}
+        </div>
+      </div>
+    </div>
+  )
+})
+
+// Sizes for the height estimate of a row not yet measured (TranscriptRow): the time column (w-28 plus
+// the gap), text-sm at leading-relaxed (14 px x 1.625), about 7.4 px a character, the row's bottom
+// padding, and the left column's two lines when speakers are shown.
+const TIME_COLUMN_PX = 124
+const LINE_PX = 22.75
+const CHAR_PX = 7.4
+const ROW_GAP_PX = 12
+
+function sameSpeakers(a: Record<string, string>, b: Record<string, string>): boolean {
+  if (a === b) return true
+  const ka = Object.keys(a)
+  if (ka.length !== Object.keys(b).length) return false
+  return ka.every((k) => a[k] === b[k])
+}
+
+/** The segments of a transcript in a virtualized list: a 30,000-word transcript renders only the
+ *  rows near the visible part, and re-renders only when the transcript, the speaker names or the
+ *  playing segment change, not when the rest of the window does. */
+const TranscriptList = memo(
+  function TranscriptList({
+    file,
+    speakerNames,
+    single,
+    playTitle
+  }: {
+    file: TranscriptFile
+    speakerNames: Record<string, string>
+    single: boolean
+    playTitle: string
+  }): ReactNode {
+    const segments = file.segments
+    const { starts, ends } = useMemo(() => {
+      const s = new Float64Array(segments.length)
+      const e = new Float64Array(segments.length)
+      segments.forEach((seg, i) => {
+        s[i] = Number(seg.start) || 0
+        e[i] = Number(seg.end) || s[i]
+      })
+      return { starts: s, ends: e }
+    }, [segments])
+    const playing = usePlayingSegment(starts, ends)
+    const estimate = useCallback(
+      (i: number, width: number) => {
+        const chars = width > TIME_COLUMN_PX + 100 ? (width - TIME_COLUMN_PX) / CHAR_PX : 60
+        const text = estimateRowHeight(segments[i]?.text.length ?? 0, chars, LINE_PX, 0)
+        return Math.max(text, single ? 20 : 38) + ROW_GAP_PX
+      },
+      [segments, single]
+    )
+    const renderRow = useCallback(
+      (i: number) => {
+        const seg = segments[i]
+        return (
+          <TranscriptRow
+            seg={seg}
+            label={speakerNames[seg.speaker] ?? seg.speaker}
+            single={single}
+            playing={i === playing}
+            playTitle={playTitle}
+          />
+        )
+      },
+      [segments, speakerNames, single, playing, playTitle]
+    )
+    // Fixed-height, self-scrolling window so a long transcript doesn't grow the whole page.
+    return (
+      <VirtualList
+        count={segments.length}
+        estimate={estimate}
+        renderRow={renderRow}
+        className="max-h-[55vh] overflow-y-auto pr-1"
+      />
+    )
+  },
+  (a, b) =>
+    a.file === b.file && a.single === b.single && a.playTitle === b.playTitle && sameSpeakers(a.speakerNames, b.speakerNames)
+)
+
 function TranscriptView({ file, meeting }: { file: TranscriptFile; meeting: Meeting }): ReactNode {
-  const { t } = useApp()
-  const speakers = [...new Set(file.segments.map((s) => s.speaker))]
+  const { t } = useT()
+  const speakers = useMemo(() => [...new Set(file.segments.map((s) => s.speaker))], [file])
   // Single speaker = a one-stream transcript (e.g. bleed) — drop the speaker column entirely.
   const single = speakers.length <= 1
   return (
     <div>
       {!single && <SpeakerChips meeting={meeting} speakers={speakers} />}
-      {/* Fixed-height, self-scrolling window so a long transcript doesn't grow the whole page. */}
-      <div className="max-h-[55vh] space-y-3 overflow-y-auto pr-1">
-        {file.segments.map((seg: TranscriptSegment, i) => (
-          <div key={i} className="flex gap-3">
-            <div className="w-28 shrink-0 pt-0.5 text-right">
-              {!single && (
-                <div className="text-xs font-medium" style={{ color: speakerColor(seg.speaker) }}>
-                  {meeting.speakers[seg.speaker] ?? seg.speaker}
-                </div>
-              )}
-              <button
-                type="button"
-                onClick={() => playFrom(seg.start)}
-                title={t('audio.playFrom')}
-                className="text-[11px] tabular-nums text-neutral-400 hover:text-accent-500 hover:underline"
-              >
-                {formatDuration(seg.start)}
-              </button>
-            </div>
-            <div className="min-w-0 flex-1 break-words text-sm leading-relaxed text-neutral-800 dark:text-neutral-100">
-              {seg.text}
-            </div>
-          </div>
-        ))}
-      </div>
+      <TranscriptList file={file} speakerNames={meeting.speakers} single={single} playTitle={t('audio.playFrom')} />
     </div>
   )
 }
@@ -963,7 +1124,7 @@ function TranscriptView({ file, meeting }: { file: TranscriptFile; meeting: Meet
 /** Some chunks of the recording failed in recognition: say how many and which time ranges are
  *  missing from the transcript. */
 function PartialNotice({ partial }: { partial: TranscriptPartial }): ReactNode {
-  const { t } = useApp()
+  const { t } = useT()
   const ranges = formatTimeRanges(Array.isArray(partial.failedRanges) ? partial.failedRanges : [])
   return (
     <div className="mb-3 flex items-start gap-2 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-700 dark:bg-amber-500/15 dark:text-amber-200">
@@ -980,7 +1141,10 @@ function PartialNotice({ partial }: { partial: TranscriptPartial }): ReactNode {
 }
 
 function TranscriptSection({ meeting }: { meeting: Meeting }): ReactNode {
-  const { runTranscription, jobs, settings, t } = useApp()
+  const { runTranscription } = useActions()
+  const jobs = useJobs()
+  const { settings } = useSettings()
+  const { t } = useT()
   const blocked = useEditBlock(meeting)
   const [tab, setTab] = useState<'transcript' | 'diarized'>('transcript')
   const [plain, setPlain] = useState<TranscriptFile | null>(null)

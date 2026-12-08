@@ -14,6 +14,9 @@ export interface ArtifactState {
   /** Transcripts, and notes made from one: true when part of the recording could not be
    *  recognized (see TranscriptFile.partial). Absent in older meeting.json files. */
   partial?: boolean
+  /** Notes only: true when the model stopped at its output limit (finish_reason "length"), so the
+   *  end of the notes is missing. Absent otherwise. */
+  truncated?: boolean
 }
 
 /** How one track of a recording turned out, written at Stop. 'ok': audio from the chosen device;
@@ -142,6 +145,10 @@ export interface AppSettings {
   // API key stored per provider, so switching DeepSeek/OpenRouter/Mistral keeps each key.
   notesApiKeys: Partial<Record<NotesProvider, string>>
   notesPrompt: string
+  // The user's own OpenAI-compatible server (notesProvider 'custom'): its base address, such as
+  // http://localhost:11434/v1, and its context in tokens (a longer request is not sent).
+  customLlmUrl: string
+  customLlmContext: number
   // Automation: run steps automatically after a recording finishes.
   autoTranscribe: boolean
   autoDiarize: boolean
@@ -176,7 +183,7 @@ export interface AppSettings {
   onboardingDone: boolean
 }
 
-export type NotesProvider = 'deepseek' | 'openrouter' | 'mistral'
+export type NotesProvider = 'deepseek' | 'openrouter' | 'mistral' | 'custom'
 
 /** The settings that hold secrets. The window never gets them (only their last 4 characters, in
  *  PublicSettings), and writes a new one only through settings:setSecret. */

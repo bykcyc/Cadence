@@ -11,7 +11,7 @@ const h = vi.hoisted(() => ({
   records: '',
   settings: {} as Record<string, unknown>,
   reply: '' as string | Error,
-  prompts: [] as { prompt: string; system?: string }[],
+  prompts: [] as { prompt: string; system?: string; noReasoning?: boolean; replyTokens?: number }[],
   beforeReply: null as null | (() => Promise<unknown>),
   logged: [] as string[],
   events: [] as { channel: string; payload?: unknown }[]
@@ -26,8 +26,8 @@ vi.mock('../broadcast', () => ({
   broadcast: (channel: string, payload?: unknown) => h.events.push({ channel, payload })
 }))
 vi.mock('../providers/chat', () => ({
-  chatComplete: async (prompt: string, opts: { system?: string } = {}) => {
-    h.prompts.push({ prompt, system: opts.system })
+  chatComplete: async (prompt: string, opts: { system?: string; noReasoning?: boolean; replyTokens?: number } = {}) => {
+    h.prompts.push({ prompt, system: opts.system, noReasoning: opts.noReasoning, replyTokens: opts.replyTokens })
     if (h.beforeReply) await h.beforeReply()
     if (h.reply instanceof Error) throw h.reply
     return h.reply
@@ -224,6 +224,9 @@ describe('makeTitle', () => {
     expect(fileOf(id).id).toBe(id)
     expect(h.prompts).toHaveLength(1)
     expect(h.prompts[0].prompt).toMatch(/^Transcript of the meeting/)
+    // A model on the user's own server is asked not to think; the context check leaves room for a title.
+    expect(h.prompts[0].noReasoning).toBe(true)
+    expect(h.prompts[0].replyTokens).toBe(100)
     expect(h.prompts[0].prompt).toContain('betaword')
     expect(h.prompts[0].prompt).not.toContain('alphaword')
     expect(h.prompts[0].system).toContain('title')

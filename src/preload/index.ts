@@ -102,7 +102,9 @@ const api = {
     openExternal: (url: string): Promise<void> => ipcRenderer.invoke(IPC.openExternal, url)
   },
   llm: {
-    getModels: (): Promise<{ models?: LlmModelInfo[]; error?: string }> => ipcRenderer.invoke(IPC.llmGetModels)
+    /** The OpenRouter catalog, or with 'custom' the models of the user's own server. */
+    getModels: (provider?: 'openrouter' | 'custom'): Promise<{ models?: LlmModelInfo[]; error?: string }> =>
+      ipcRenderer.invoke(IPC.llmGetModels, provider)
   },
   // Live audio levels during recording / mic test (main -> renderer).
   onLevel: (cb: (level: LevelUpdate) => void): (() => void) => {

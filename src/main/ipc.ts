@@ -35,6 +35,8 @@ import {
 } from './jobs/title'
 import { providerLabel } from './providers/llm-errors'
 import { cleanSecret, currentApiKey, currentModel } from '@shared/notes'
+import { customServerLabel, llmSetupProblem } from '@shared/llm'
+import { customModels } from './providers/custom-models'
 import { startWatcher } from './watcher'
 import { restartLocalApi } from './local-api'
 import { getDictationState, applyDictationBindings } from './dictation'
@@ -107,9 +109,9 @@ export function registerIpc(): void {
       }
       // Without a key or a model every request would fail: say so before the question, not after it.
       const s = getSettings()
-      const missing = !currentApiKey(s) ? mt('llm.errNoApiKey') : !currentModel(s).trim() ? mt('llm.errNoModel') : null
-      if (missing) {
-        backfillNotStarted({ error: missing })
+      const problem = llmSetupProblem(s, currentApiKey(s), currentModel(s))
+      if (problem) {
+        backfillNotStarted({ error: mt(problem) })
         return null
       }
       const res = await dialog.showMessageBox(windowOf(e), {
@@ -119,7 +121,10 @@ export function registerIpc(): void {
         cancelId: 0,
         noLink: true,
         message: mt('title.backfillQuestion', { n: list.length }),
-        detail: mt('title.backfillDetail', { provider: providerLabel(s.notesProvider), model: currentModel(s) })
+        detail: mt('title.backfillDetail', {
+          provider: s.notesProvider === 'custom' ? customServerLabel(s.customLlmUrl) : providerLabel(s.notesProvider),
+          model: currentModel(s)
+        })
       })
       if (res.response !== 1) return null
     } finally {
@@ -219,10 +224,12 @@ export function registerIpc(): void {
     if (typeof url === 'string' && /^https:\/\//i.test(url)) void shell.openExternal(url)
   })
   // Fetch the list of available models from OpenRouter, with the stored OpenRouter key if there is
-  // one (the window never has it).
+  // one (the window never has it). With 'custom': the models of the user's own server (GET /models
+  // next to its chat address), with its key if one is set.
   ipcMain.handle(
     IPC.llmGetModels,
-    async (): Promise<{ models?: LlmModelInfo[]; error?: string }> => {
+    async (_e, provider?: unknown): Promise<{ models?: LlmModelInfo[]; error?: string }> => {
+      if (provider === 'custom') return customModels()
       const apiKey = cleanSecret(getSettings().notesApiKeys?.openrouter)
       try {
         // The catalog is public: the key is sent only if present (no key needed to browse).
