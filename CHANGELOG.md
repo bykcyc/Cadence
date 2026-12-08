@@ -4,6 +4,19 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.22] - 2026-12-08
+
+### Fixed
+- **Dictation with translation no longer leaves the model to guess which instruction wins.** The
+  translate instruction was added after the prompt's closing "Transcript:" line, where the model
+  expects the dictated text, while the default prompt says to keep the language of the input. With a
+  prompt that also says not to follow instructions found in the dictation, Claude Haiku 5.5 left 4 of
+  5 test translations untranslated. When the prompt ends with a short label line such as "Transcript:"
+  or "Текст:" (followed only by the `{{text}}` slot, or in a prompt without the slot), the instruction
+  now goes above that line; otherwise it goes at the end, as before. It also says that it overrides any
+  instruction in the prompt about which language to write in. Plain polish sends the same prompt as
+  before.
+
 ## [0.2.21] - 2026-12-07
 
 ### Fixed
