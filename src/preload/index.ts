@@ -56,6 +56,9 @@ const api = {
     openFolder: (id: string): Promise<void> => ipcRenderer.invoke(IPC.openMeetingFolder, id),
     readArtifact: <T = unknown>(id: string, relPath: string): Promise<T | null> =>
       ipcRenderer.invoke(IPC.readArtifact, id, relPath),
+    /** A text file of the meeting (notes.md), or null when it cannot be read. */
+    readText: (id: string, relPath: string): Promise<string | null> =>
+      ipcRenderer.invoke(IPC.readTextArtifact, id, relPath),
     setSpeakers: (id: string, labels: Record<string, string>): Promise<Meeting | null> =>
       ipcRenderer.invoke(IPC.setSpeakerLabels, id, labels),
     onChanged: (cb: () => void): (() => void) => {

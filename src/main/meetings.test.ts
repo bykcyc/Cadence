@@ -62,6 +62,7 @@ import {
   meetingFolder,
   unreadableError,
   readArtifact,
+  readTextArtifact,
   renameMeeting,
   setProcessed,
   setSpeakerLabels,
@@ -243,6 +244,15 @@ describe('meeting ids from outside', () => {
     expect(await readArtifact(id, 'meeting.json')).toMatchObject({ id })
     expect(await deleteMeeting('../x')).toBe('invalid meeting id')
     expect(h.trashed).toEqual([])
+  })
+
+  it('reads a text file of a meeting (notes.md) only inside its folder', async () => {
+    const id = await newMeeting()
+    writeFileSync(join(h.records, id, 'notes.md'), '# Notes' + String.fromCharCode(10) + '- one', 'utf8')
+    expect(await readTextArtifact(id, 'notes.md')).toBe('# Notes' + String.fromCharCode(10) + '- one')
+    expect(await readTextArtifact(id, 'missing.md')).toBeNull()
+    expect(await readTextArtifact(id, '../notes.md')).toBeNull()
+    expect(await readTextArtifact('..', 'notes.md')).toBeNull()
   })
 })
 

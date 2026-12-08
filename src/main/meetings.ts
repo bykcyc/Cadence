@@ -247,6 +247,17 @@ export async function readArtifact(id: string, relPath: string): Promise<unknown
   }
 }
 
+/** A text file of a meeting (notes.md) for the window, or null when it cannot be read. Read here and
+ *  sent over IPC: since Electron 45 (Chromium 156) the page may not fetch() a tmedia:// URL. */
+export async function readTextArtifact(id: string, relPath: string): Promise<string | null> {
+  if (!isMeetingId(id) || !isPlainFileName(relPath)) return null
+  try {
+    return await readFile(join(meetingFolder(id), relPath), 'utf8')
+  } catch {
+    return null
+  }
+}
+
 /** Tries `act` up to 10 times, 200 ms apart: on Windows the window's <audio> can keep a recording
  *  file open, and the OS may free the handle a beat after the window lets go of it. Returns the last
  *  error's text, or null once it worked. */

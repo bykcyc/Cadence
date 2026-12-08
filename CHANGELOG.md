@@ -4,6 +4,16 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-08
+
+### Fixed
+- **Meeting notes show again.** In 0.4.0 (Electron 45, Chromium 156) the page was no longer allowed to
+  fetch notes.md through the app's tmedia:// scheme, and the notes box showed the invitation to make
+  notes although they were saved. Notes are now read through the main process. If they cannot be
+  read, the box says so and where the file is, instead of offering to make them.
+- The notes texts no longer name DeepSeek whatever provider is chosen; in Russian the Notes button and
+  the notes heading are translated.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

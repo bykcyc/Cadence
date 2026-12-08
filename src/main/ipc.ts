@@ -13,6 +13,7 @@ import {
   setProcessed,
   setSpeakerLabels,
   readArtifact,
+  readTextArtifact,
   openRecordsFolder,
   openMeetingFolder,
   ensureRecordsDir,
@@ -167,6 +168,7 @@ export function registerIpc(): void {
     }
   })
   ipcMain.handle(IPC.readArtifact, (_e, id: string, relPath: string) => readArtifact(id, relPath))
+  ipcMain.handle(IPC.readTextArtifact, (_e, id: string, relPath: string) => readTextArtifact(id, relPath))
   ipcMain.handle(IPC.setSpeakerLabels, (_e, id: string, labels: Record<string, string>) =>
     setSpeakerLabels(id, labels)
   )

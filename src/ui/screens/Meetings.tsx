@@ -759,6 +759,7 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
   const { t } = useT()
   const blocked = useEditBlock(meeting)
   const [notes, setNotes] = useState<string | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
   const n = meeting.artifacts.notes
   const job = jobs[jobKey(meeting.id, 'notes')]
   const running = jobBusy(job, n.status)
@@ -766,14 +767,24 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
     meeting.artifacts.transcript.status === 'done' ||
     meeting.artifacts.diarizedTranscript.status === 'done'
 
+  // Read through IPC: since Electron 45 (Chromium 156) the page may not fetch() a tmedia:// URL.
   useEffect(() => {
+    let current = true
+    setLoadFailed(false)
     if (n.status === 'done' && n.path) {
-      void fetch(mediaUrl(meeting.id, n.path))
-        .then((r) => r.text())
-        .then(setNotes)
-        .catch(() => setNotes(null))
+      void window.api.meetings
+        .readText(meeting.id, n.path)
+        .catch(() => null)
+        .then((text) => {
+          if (!current) return
+          setNotes(text)
+          setLoadFailed(text === null)
+        })
     } else setNotes(null)
-  }, [meeting.id, n.status, n.path])
+    return () => {
+      current = false
+    }
+  }, [meeting.id, n.status, n.path, n.completedAt])
 
   return (
     <Card className="p-5">
@@ -841,6 +852,11 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
           )}
           <MiniMarkdown text={notes} />
         </>
+      ) : loadFailed ? (
+        <div className="flex items-start gap-2 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{t('notes.loadError')}</span>
+        </div>
       ) : (
         <p className="py-4 text-sm text-neutral-500">
           {hasTranscript ? t('notes.empty') : t('notes.needTranscript')}

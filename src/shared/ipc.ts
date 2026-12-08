@@ -32,6 +32,7 @@ export const IPC = {
   titleBackfillStateEvent: 'title:backfillStateChanged', // main -> renderer (push): TitleBackfillState
   jobProgressEvent: 'job:progress', // main -> renderer (push)
   readArtifact: 'meetings:readArtifact', // (meetingId, relPath) -> JSON
+  readTextArtifact: 'meetings:readText', // (meetingId, relPath) -> string | null (notes.md)
   setSpeakerLabels: 'meetings:setSpeakers', // (meetingId, labels)
 
   // meetings
