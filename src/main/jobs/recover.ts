@@ -2,7 +2,9 @@ import { app } from 'electron'
 import { basename, dirname, join, resolve } from 'node:path'
 import { readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { ArtifactState, AudioFormat, Meeting, MeetingAudio } from '@shared/types'
-import { getMeeting, listMeetings, meetingFolder, writeMeeting } from '../meetings'
+import { getMeeting, listMeetings, meetingFolder, updateMeeting } from '../meetings'
+import { parseMeetingJson } from '../meeting-file'
+import { isBusy, jobRecoveryDone, recoveryWaitExpired } from './busy'
 import { getRecordsDir, getSettings } from '../settings'
 import { log } from '../logger'
 import { mt } from '../i18n'
@@ -38,41 +40,66 @@ async function previousResultIsValid(folder: string, a: ArtifactState): Promise<
 }
 
 /**
- * Called once at startup, BEFORE any job can start. Jobs live in memory, so a status of
- * "queued"/"running" in meeting.json can only be left over from a run that was cut short (app closed
- * or crashed mid-job). Left as-is, the meeting shows a spinner forever and its buttons stay disabled.
- * Each such artifact goes back to its previous result if one is intact on disk ("Again" was
- * interrupted), otherwise to an error that says to run it again. Stale temp audio is removed.
+ * Called once at startup. Jobs live in memory, so a status of "queued"/"running" in meeting.json can
+ * only be left over from a run that was cut short (app closed or crashed mid-job). Left as-is, the
+ * meeting shows a spinner forever and its buttons stay disabled. Each such artifact goes back to its
+ * previous result if one is intact on disk ("Again" was interrupted), otherwise to an error that says
+ * to run it again. Stale temp audio is removed. A job the window starts meanwhile waits until this is
+ * over (waitForJobRecovery), so nothing here can be a job of this run; only if that wait ran out
+ * (recoveryWaitExpired) are meetings with a job left alone.
  */
-export async function recoverInterruptedJobs(): Promise<void> {
+export async function recoverInterruptedJobs(): Promise<boolean> {
+  try {
+    return await recoverAll()
+  } finally {
+    jobRecoveryDone()
+  }
+}
+
+/** Returns true when a meeting.json was changed (the list in the window is out of date then). */
+async function recoverAll(): Promise<boolean> {
   let meetings: Meeting[]
   try {
-    meetings = await listMeetings()
+    meetings = await listMeetings({ strict: true })
   } catch (e) {
     log('warn', 'job recovery: could not list meetings:', e instanceof Error ? e.message : String(e))
-    return
+    return false
   }
+  let changedAny = false
+  const stuck = (m: Meeting): boolean =>
+    JOB_ARTIFACTS.some((k) => m.artifacts[k]?.status === 'running' || m.artifacts[k]?.status === 'queued')
+  const ownJob = (id: string): boolean => recoveryWaitExpired() && isBusy(id)
   for (const m of meetings) {
     const folder = meetingFolder(m.id)
     try {
-      let changed = false
-      for (const k of JOB_ARTIFACTS) {
-        const a = m.artifacts[k]
-        if (!a || (a.status !== 'running' && a.status !== 'queued')) continue
-        if (await previousResultIsValid(folder, a)) {
-          m.artifacts[k] = { ...a, status: 'done', error: null }
-        } else {
-          m.artifacts[k] = { ...a, status: 'error', error: mt('job.interrupted') }
-        }
-        changed = true
-        log('info', `job recovery: ${m.id} ${k} was "${a.status}" → ${m.artifacts[k].status}`)
+      // Read again under the meeting's lock; a meeting.json that cannot be read is left as it is.
+      if (stuck(m) && !ownJob(m.id)) {
+        let changed = false
+        await updateMeeting(m.id, async (meeting) => {
+          if (ownJob(m.id)) return false
+          for (const k of JOB_ARTIFACTS) {
+            const a = meeting.artifacts[k]
+            if (!a || (a.status !== 'running' && a.status !== 'queued')) continue
+            if (await previousResultIsValid(folder, a)) {
+              meeting.artifacts[k] = { ...a, status: 'done', error: null }
+            } else {
+              meeting.artifacts[k] = { ...a, status: 'error', error: mt('job.interrupted') }
+            }
+            changed = true
+            log('info', `job recovery: ${m.id} ${k} was "${a.status}" → ${meeting.artifacts[k].status}`)
+          }
+          return changed ? undefined : false
+        })
+        if (changed) changedAny = true
       }
-      if (changed) await writeMeeting(m)
-      for (const t of STALE_TEMPS) await rm(join(folder, t), { force: true }).catch(() => {})
+      if (!ownJob(m.id)) {
+        for (const t of STALE_TEMPS) await rm(join(folder, t), { force: true }).catch(() => {})
+      }
     } catch (e) {
       log('warn', `job recovery failed for ${m.id}:`, e instanceof Error ? e.message : String(e))
     }
   }
+  return changedAny
 }
 
 // ---- Unfinished recordings ----------------------------------------------------------------------
@@ -172,7 +199,11 @@ export async function deleteWavsNamedAsFlac(
   logPrefix: string
 ): Promise<number> {
   const meeting = await getMeeting(id, folder).catch(() => null)
-  if (!meeting || !wavs.every((w) => meeting.audio[w.track]?.toLowerCase() === `${w.track}.flac`)) {
+  if (
+    !meeting ||
+    meeting.readError !== undefined ||
+    !wavs.every((w) => meeting.audio[w.track]?.toLowerCase() === `${w.track}.flac`)
+  ) {
     log('warn', `${logPrefix}: meeting.json does not name the FLACs (changed meanwhile?), keeping the WAVs`)
     return wavs.length
   }
@@ -349,39 +380,45 @@ export async function repairFolder(folder: string, opts: RepairOptions): Promise
   }
   for (const [t, { file }] of wavs) final[t] ??= basename(file)
 
-  // Re-read right before the write: a rename or a "processed" mark made meanwhile stays.
-  const meeting = await getMeeting(id, folder)
-  if (!meeting) throw new Error('meeting folder vanished')
-  const tracks: Record<Track, string | null> = { mic: null, system: null }
-  for (const t of TRACKS) {
-    const kept = final[t] ?? meeting.audio[t] ?? findFile(names, `${t}.flac`)
-    tracks[t] = kept && (await exists(join(folder, kept))) ? kept : null
-  }
-  const named = [tracks.mic, tracks.system].filter((n): n is string => n !== null)
-  const longestSec = Math.max(...[...wavs.values()].map((w) => w.m.durationSec))
-  const mixed =
-    (meeting.audio.mixed && (await exists(join(folder, meeting.audio.mixed))) ? meeting.audio.mixed : null) ??
-    (await finishedMix(folder, names, longestSec))
-  const audio: MeetingAudio = {
-    mic: tracks.mic,
-    system: tracks.system,
-    mixed,
-    format: named.length > 0 && named.every((n) => n.toLowerCase().endsWith('.flac')) ? 'flac' : format,
-    sampleRate: [...wavs.values()][0].m.sampleRate,
-    // Track health from the recorder's own save (item 1.3) is kept: the repair only finishes files.
-    ...(meeting.audio.tracks ? { tracks: meeting.audio.tracks } : {})
-  }
-  const saved = typeof meeting.durationSec === 'number' ? meeting.durationSec : null
-  const durationSec = repairedDurationSec(
-    [...wavs.values()].map((w) => w.m.durationSec),
-    saved
+  // Read again right before the write, under the meeting's lock: a rename or a "processed" mark made
+  // meanwhile stays. A meeting.json that cannot be read is never written (updateMeeting throws).
+  let written: string | null = null
+  const after = await updateMeeting(
+    id,
+    async (meeting) => {
+      const tracks: Record<Track, string | null> = { mic: null, system: null }
+      for (const t of TRACKS) {
+        const kept = final[t] ?? meeting.audio[t] ?? findFile(names, `${t}.flac`)
+        tracks[t] = kept && (await exists(join(folder, kept))) ? kept : null
+      }
+      const named = [tracks.mic, tracks.system].filter((n): n is string => n !== null)
+      const longestSec = Math.max(...[...wavs.values()].map((w) => w.m.durationSec))
+      const mixed =
+        (meeting.audio.mixed && (await exists(join(folder, meeting.audio.mixed))) ? meeting.audio.mixed : null) ??
+        (await finishedMix(folder, names, longestSec))
+      const audio: MeetingAudio = {
+        mic: tracks.mic,
+        system: tracks.system,
+        mixed,
+        format: named.length > 0 && named.every((n) => n.toLowerCase().endsWith('.flac')) ? 'flac' : format,
+        sampleRate: [...wavs.values()][0].m.sampleRate,
+        // Track health from the recorder's own save (item 1.3) is kept: the repair only finishes files.
+        ...(meeting.audio.tracks ? { tracks: meeting.audio.tracks } : {})
+      }
+      const saved = typeof meeting.durationSec === 'number' ? meeting.durationSec : null
+      const durationSec = repairedDurationSec(
+        [...wavs.values()].map((w) => w.m.durationSec),
+        saved
+      )
+      if (meeting.durationSec === durationSec && JSON.stringify(meeting.audio) === JSON.stringify(audio)) return false
+      meeting.durationSec = durationSec
+      meeting.audio = audio
+      written = `meeting.json: ${durationSec} s${mixed && mixed !== before?.audio.mixed ? `, ${mixed} named` : ''}`
+    },
+    { folder }
   )
-  if (meeting.durationSec !== durationSec || JSON.stringify(meeting.audio) !== JSON.stringify(audio)) {
-    meeting.durationSec = durationSec
-    meeting.audio = audio
-    await writeMeeting(meeting, folder)
-    notes.push(`meeting.json: ${durationSec} s${mixed && mixed !== before?.audio.mixed ? `, ${mixed} named` : ''}`)
-  }
+  if (!after) throw new Error('meeting folder vanished')
+  if (written) notes.push(written)
 
   // Last: the WAVs, now that meeting.json names the FLACs.
   let left = 0
@@ -439,7 +476,7 @@ async function folderFacts(
   const metaName = findFile(names, 'meeting.json')
   if (metaName) {
     try {
-      const parsed = JSON.parse(await readFile(join(folder, metaName), 'utf8')) as Partial<Meeting>
+      const parsed = parseMeetingJson(await readFile(join(folder, metaName)))
       durationSec = typeof parsed.durationSec === 'number' ? parsed.durationSec : null
     } catch {
       meetingUnreadable = true

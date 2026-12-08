@@ -1,13 +1,13 @@
 import { app, BrowserWindow, dialog } from 'electron'
 import { writeFile, mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { IPC } from '@shared/ipc'
 import { registerDisplayMediaHandler } from './display-media'
-import { initSettings, getSettings, onSettingsReloaded } from './settings'
+import { initSettings, getSettings, settingsResetCopy, getRecordsDir } from './settings'
 import { ensureRecordsDir } from './meetings'
 import { createMainWindow, showMainWindow, setQuitting, getMainWindow, applyThemeToWindow } from './windows'
-import { createTray } from './tray'
+import { createTray, notifyFromTray } from './tray'
 import { syncAutoStartFromSettings } from './autostart'
 import { registerIpc } from './ipc'
 import { recordingStore } from './state'
@@ -32,8 +32,8 @@ import { startLocalApi, stopLocalApi } from './local-api'
 import { initHistory } from './dictation-history'
 import {
   registerDictation,
+  watchCapturePage,
   stopDictation,
-  applyDictationBindings,
   scheduleAsrPrewarm,
   dictationInProgress,
   settleDictationForQuit,
@@ -47,11 +47,34 @@ import { quitPromptKeys } from './quit-prompt'
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+/**
+ * The app cannot start (no settings, no window): say why in a dialog and exit. Before this, a failed
+ * start left a process with no window and no tray that held the single-instance lock, so every later
+ * start did nothing until it was ended in the Task Manager.
+ */
+function failStartup(e: unknown): void {
+  log('error', 'startup failed:', e instanceof Error ? (e.stack ?? e.message) : String(e))
+  try {
+    dialog.showErrorBox('Cadence', mt('startup.fatal', { error: errText(e).slice(0, 300) }))
+  } catch {
+    // no dialog either: the log has it
+  }
+  app.exit(1)
+}
+
+/** A verification flag (--screenshots, --selftest-record, --selftest-transcribe). An installed build
+ *  takes them only with CADENCE_DEBUG=1 in its environment: a shortcut with such a flag would
+ *  otherwise record or transcribe on its own. */
+function debugFlag(flag: string): boolean {
+  return process.argv.includes(flag) && (!app.isPackaged || process.env.CADENCE_DEBUG === '1')
+}
+
 // Verification runs: no autostart entry, no watcher or local API, no quit prompt.
-const automation =
-  process.argv.includes('--selftest-record') ||
-  process.argv.includes('--screenshots') ||
-  process.argv.includes('--selftest-transcribe')
+const automation = debugFlag('--selftest-record') || debugFlag('--screenshots') || debugFlag('--selftest-transcribe')
 
 /** Settles once recordings an earlier run left unfinished are repaired (see runStartupRepair). */
 let repairDone: Promise<void> = Promise.resolve()
@@ -241,58 +264,108 @@ if (!gotLock) {
   })
 
   app.whenReady().then(async () => {
-    electronApp.setAppUserModelId('com.cadence.app')
-    app.on('browser-window-created', (_, window) => {
-      optimizer.watchWindowShortcuts(window)
-    })
+    try {
+      electronApp.setAppUserModelId('com.cadence.app')
+      app.on('browser-window-created', (_, window) => {
+        optimizer.watchWindowShortcuts(window)
+      })
+      try {
+        initLogger()
+      } catch {
+        // no log file: the app works on without one
+      }
+      // Without settings nothing works. A settings.json that cannot be read is put aside and the
+      // app starts from the defaults (told below); any other failure ends the start (failStartup).
+      initSettings()
+    } catch (e) {
+      failStartup(e)
+      return
+    }
 
-    initLogger()
-    initSettings()
-    initHistory()
-    await ensureRecordsDir()
-    // Before any job can start: un-stick meetings left "running" by a previous run that was cut short.
-    await recoverInterruptedJobs()
+    // Steps after the settings: each on its own, so one that fails is logged and the others still
+    // run. The window and the tray come first, so that whatever fails after them the app is there
+    // to say so.
+    let failed = 0
+    const step = async (name: string, fn: () => unknown): Promise<boolean> => {
+      try {
+        await fn()
+        return true
+      } catch (e) {
+        failed++
+        log('error', `startup: ${name} failed:`, e instanceof Error ? (e.stack ?? e.message) : String(e))
+        return false
+      }
+    }
+
     // Until unfinished recordings are repaired (runStartupRepair, below), Start is disabled.
     recordingStore.set({ repairing: true })
-    applyContentSecurityPolicy()
-    registerMediaProtocol()
+    await step('content security policy', () => applyContentSecurityPolicy())
+    await step('media protocol', () => registerMediaProtocol())
     // System audio (loopback of the Windows default output) for every getDisplayMedia of the
     // recorder, for the whole run: a re-open after a device change needs no round-trip.
-    registerDisplayMediaHandler()
+    await step('display media handler', () => registerDisplayMediaHandler())
+    // Before the window: its first calls (settings, meetings) need the handlers. A job started from
+    // the window before the job recovery below waits until it is done (waitForJobRecovery).
+    await step('IPC', () => registerIpc())
+    // Also before the window: dictation must see the page's first "capture ready" signal, while
+    // the dictation step itself (key hook, overlay) runs after the window.
+    await step('capture page watch', () => watchCapturePage())
+    try {
+      const launchedHidden = process.argv.includes('--hidden')
+      createMainWindow(!launchedHidden)
+      applyThemeToWindow(getSettings().theme)
+    } catch (e) {
+      failStartup(e)
+      return
+    }
+    await step('tray', () => createTray())
+    await step('session end watch', () => watchSessionEnd())
+
+    await step('dictation history', () => initHistory())
     // Skip autostart registration in automation runs so a temp build path
     // never gets written into Windows startup.
-    if (!automation) syncAutoStartFromSettings(getSettings().autoStart, getSettings().startMinimized)
-    registerIpc()
     if (!automation) {
+      await step('autostart', () => syncAutoStartFromSettings(getSettings().autoStart, getSettings().startMinimized))
+    }
+    if (!automation) {
+      // Before the records folder and the job recovery below: on a slow or unreachable records folder
+      // (a network share) those can take long, and the API, read-aloud and dictation must not wait.
       // The folder watcher starts after the startup repair (runStartupRepair).
-      startLocalApi()
-      registerTts() // TTS playback-ended IPC; hotkey bindings applied via dictation manager
-      registerDictation() // starts the global key hook; bindings active only if enabled
-      // If settings.json is changed by another process (e.g. a freshly-installed instance, or one
-      // that lingered after an update), reload it and re-apply hotkey bindings so this instance can
-      // never keep serving a stale API key / hotkey set. The key itself is read fresh per request.
-      onSettingsReloaded(() => applyDictationBindings())
+      await step('local API', () => startLocalApi())
+      await step('read-aloud', () => registerTts()) // TTS playback-ended IPC; hotkey bindings applied via dictation manager
+      await step('dictation', () => registerDictation()) // starts the global key hook; bindings active only if enabled
+      // Dictation on and used lately: load the speech model a few seconds after launch (it holds
+      // VRAM from then on). Set up here, not after the records folder: that can take long.
+      scheduleAsrPrewarm()
       // Pre-warm the lightweight read-aloud engine in the background so the first use is fast.
       if (getSettings().ttsEnabled) void ensureTtsPython().catch(() => {})
     }
+    const recordsOk = await step('records folder', () => ensureRecordsDir())
+    // Un-stick meetings left "running" by a previous run that was cut short; the window, open by
+    // now, gets the corrected list.
+    await step('job recovery', async () => {
+      if (await recoverInterruptedJobs()) broadcast(IPC.meetingsChangedEvent)
+    })
 
-    const launchedHidden = process.argv.includes('--hidden')
-    createMainWindow(!launchedHidden)
-    applyThemeToWindow(getSettings().theme)
-    createTray()
-    watchSessionEnd()
     repairDone = runStartupRepair(!automation)
-    // Dictation on and used lately: load the speech model a few seconds after launch (it holds VRAM
-    // from then on).
-    if (!automation) scheduleAsrPrewarm()
+    // One notification (a second one would replace the first): the most important problem.
+    const resetCopy = settingsResetCopy()
+    const problem = resetCopy
+      ? mt('startup.settingsReset', { file: basename(resetCopy) })
+      : !recordsOk
+        ? mt('startup.recordsDirFailed', { path: getRecordsDir() })
+        : failed > 0
+          ? mt('startup.partial')
+          : null
+    if (problem) notifyFromTray(mt('startup.problemTitle'), problem)
 
-    if (process.argv.includes('--selftest-record')) {
+    if (debugFlag('--selftest-record')) {
       void runSelfTestRecord()
     }
-    if (process.argv.includes('--screenshots')) {
+    if (debugFlag('--screenshots')) {
       void runScreenshots()
     }
-    if (process.argv.includes('--selftest-transcribe')) {
+    if (debugFlag('--selftest-transcribe')) {
       void runSelfTestTranscribe()
     }
 

@@ -18,14 +18,13 @@ import { getMainWindow, onRendererGone } from './windows'
 import { getSettings } from './settings'
 import {
   transcribeAudio,
-  ensureOnnxReady,
-  denoiseAudio,
+  warmAsr,
   isAsrModelLoaded,
   prewarmOnnx
 } from './ml-manager'
 import { showOverlay, updateOverlay, hideOverlay, createOverlay, sendOverlayLevel } from './overlay'
 import { insertText, copyToClipboard } from './inject'
-import { addHistory, dictatedWithin } from './dictation-history'
+import { addHistory, dictatedWithin, historyErrorText } from './dictation-history'
 import { runPolish, runPolishTranslate } from './jobs/polish'
 import { ttsActivate, ttsDeactivate, stopTts } from './tts'
 import { broadcast } from './broadcast'
@@ -85,7 +84,6 @@ const NOTICE_REPEAT_MS = 20_000
 const LLM_PART_CHARS = 4_000
 const LLM_PARALLEL = 3
 // A hung helper process must not keep the session open (every later press would be ignored).
-const DENOISE_TIMEOUT_MS = 180_000
 const PASTE_TIMEOUT_MS = 15_000
 const PREWARM_DELAY_MS = 5_000
 // The launch prewarm runs only for someone who dictated within this time.
@@ -162,6 +160,7 @@ let registered = false
 // dictation listeners (ui/main.tsx), so the recorder's signal covers both. Cleared when the page is
 // gone (crash or kill) until the reloaded page sends it again.
 let captureReady = false
+let capturePageWatched = false
 // The app is quitting, or Windows is ending the session: no new dictation starts, and one still open
 // is finished without the AI step and without a paste (its text goes to the history and clipboard).
 let quitting = false
@@ -397,9 +396,10 @@ function startSession(kind: DictationKind, mode: HotkeyMode, tentative: boolean)
     `dictation #${s.id}: start ${kind} (${mode}${tentative ? ', tentative' : ''})${s.modelLoading ? ', speech model not loaded yet' : ''}`
   )
   // Warm the ONNX ASR worker (cpu/gpu per settings: ensureOnnxReady picks the device) while the
-  // user is speaking, so transcription is ready by the time they release the hotkey. A press during
-  // a cold start keeps its audio: recognition waits for the model instead of returning nothing.
-  void ensureOnnxReady().catch(() => {})
+  // user is speaking, so transcription is ready by the time they release the hotkey (warmAsr also
+  // restarts its idle countdown, so it is not stopped meanwhile). A press during a cold start keeps
+  // its audio: recognition waits for the model instead of returning nothing.
+  void warmAsr().catch(() => {})
   if (s.modelLoading) watchModelLoad(s)
   return s
 }
@@ -529,7 +529,7 @@ function cancelSession(s: Session, why: string): void {
   hideOverlay()
 }
 
-/** `p`, or a rejection once `ms` have passed: a hung helper process (denoise, paste) must not keep
+/** `p`, or a rejection once `ms` have passed: a hung helper process (the paste) must not keep
  *  the session open, or every later press would be ignored until a restart. */
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined
@@ -577,22 +577,10 @@ async function recognizeSegment(
   if (buffer.byteLength <= 44) return { text: '', failed: false, partial: false } // no audio at all
   const dir = dictationTmpDir()
   const wav = join(dir, `dictation-${sessionId}-${index}-${Date.now()}.wav`)
-  let enh: string | null = null
   try {
     await mkdir(dir, { recursive: true })
     await writeFile(wav, Buffer.from(buffer))
-    let asrInput = wav
-    if (getSettings().denoiseEnabled) {
-      // Clean room noise before recognition (DPDFNet, CPU). Fall back to raw on any error.
-      enh = wav.replace(/\.wav$/, '.enh.wav')
-      try {
-        await withTimeout(denoiseAudio(wav, enh), DENOISE_TIMEOUT_MS, 'denoise')
-        asrInput = enh
-      } catch (e) {
-        log('warn', `dictation #${sessionId}: denoise failed, using raw audio:`, e instanceof Error ? e.message : String(e))
-      }
-    }
-    const result = await transcribeAudio(asrInput)
+    const result = await transcribeAudio(wav)
     const partial = (result.failed_chunks ?? 0) > 0
     if (partial) {
       log('warn', `dictation #${sessionId}: segment ${index}: ${result.failed_chunks} of ${result.total_chunks} chunks not recognized`)
@@ -603,7 +591,6 @@ async function recognizeSegment(
     return { text: '', failed: true, partial: false }
   } finally {
     await rm(wav, { force: true }).catch(() => {})
-    if (enh) await rm(enh, { force: true }).catch(() => {})
   }
 }
 
@@ -752,7 +739,8 @@ async function finishSession(s: Session): Promise<void> {
     addHistory({ id: String(Date.now()), at: new Date().toISOString(), kind: s.kind, text })
   } catch (e) {
     // The history is a convenience: failing to save it must never cost the text itself.
-    log('warn', `dictation #${s.id}: could not save the result to the history:`, e instanceof Error ? e.message : String(e))
+    // Only the kind of error: the text being saved must never reach the log.
+    log('warn', `dictation #${s.id}: could not save the result to the history:`, historyErrorText(e))
   }
   setState({ phase: 'inserting', caption: undefined })
   if (paste) {
@@ -946,8 +934,15 @@ export function registerDictation(): void {
   ipcMain.on(IPC.dictationCaptureFallback, (_e, fallback: DictationCaptureFallback) =>
     onCaptureFallback(fallback)
   )
+}
+
+/** Follow the capture page's readiness (see captureReady). Separate from registerDictation, which
+ *  starts after the main window (index.ts): this one runs before the window is created, so the
+ *  page's first IPC.recorderReady is never missed, even when the key hook is slow or fails. */
+export function watchCapturePage(): void {
+  if (capturePageWatched) return
+  capturePageWatched = true
   // Before the page has registered its capture bridges a start would be dropped (see captureReady).
-  // This runs before the main window is created (index.ts), so the first signal is never missed.
   ipcMain.on(IPC.recorderReady, () => onCapturePageReady())
   onRendererGone(() => {
     captureReady = false
@@ -1012,7 +1007,7 @@ export function flushDictationForQuit(why: string): void {
   try {
     addHistory({ id: String(Date.now()), at: new Date().toISOString(), kind: s.kind, text })
   } catch (e) {
-    log('warn', `dictation #${s.id}: could not save the text to the history:`, e instanceof Error ? e.message : String(e))
+    log('warn', `dictation #${s.id}: could not save the text to the history:`, historyErrorText(e))
   }
   try {
     copyToClipboard(text)

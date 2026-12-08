@@ -1,10 +1,37 @@
 import { shell } from 'electron'
-import { mkdir, readdir, readFile, writeFile, rename, stat, rm } from 'node:fs/promises'
-import { join, normalize, sep } from 'node:path'
+import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import { getRecordsDir } from './settings'
 import { MEETING_SCHEMA_VERSION, type AudioFormat, type Meeting } from '@shared/types'
+import { isMeetingId } from '@shared/meeting-id'
+import {
+  MeetingUnreadableError,
+  isPlainFileName,
+  normalizeMeeting,
+  readMeetingFile,
+  withFolderLock,
+  writeMeetingFile,
+  type MeetingFileRead
+} from './meeting-file'
 import { mt } from './i18n'
 import { log } from './logger'
+
+export { MeetingUnreadableError }
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+/** The text of an error for the user: a meeting.json that cannot be read gets a translated one. */
+export function meetingErrorText(e: unknown): string {
+  if (!(e instanceof MeetingUnreadableError)) return errText(e)
+  return mt(e.transient ? 'meeting.unavailable' : 'meeting.unreadable', { reason: e.reason })
+}
+
+/** The error for a change of a meeting whose meeting.json could not be read (see readError). */
+export function unreadableError(m: Pick<Meeting, 'readError' | 'readErrorKind'>): MeetingUnreadableError {
+  return new MeetingUnreadableError(m.readError ?? '', m.readErrorKind === 'unavailable')
+}
 
 export async function ensureRecordsDir(): Promise<string> {
   const dir = getRecordsDir()
@@ -17,11 +44,15 @@ export async function openRecordsFolder(): Promise<void> {
   await shell.openPath(dir)
 }
 
+/** The folder of a meeting in the records folder. Throws for anything but a meeting id: a path, "..",
+ *  or an encoded slash from the window or a local API client never reaches the disk. */
 export function meetingFolder(id: string): string {
+  if (!isMeetingId(id)) throw new Error('invalid meeting id')
   return join(getRecordsDir(), id)
 }
 
 export async function openMeetingFolder(id: string): Promise<void> {
+  if (!isMeetingId(id)) return
   await shell.openPath(meetingFolder(id))
 }
 
@@ -80,89 +111,134 @@ async function detectAudio(folder: string): Promise<Meeting['audio']> {
   return { mic, system, mixed, format, sampleRate: 48000 }
 }
 
-/** Load meeting.json for a folder, or synthesize a record from what's on disk. */
-async function readMeeting(id: string, folder = meetingFolder(id)): Promise<Meeting | null> {
-  let info: import('node:fs').Stats
-  try {
-    info = await stat(folder)
-  } catch {
-    return null
+/** The record of a meeting from a read of its meeting.json; null when the folder is gone. A folder
+ *  without meeting.json (an early version's, one made by hand), or with one that cannot be read, gets
+ *  a record from what is in it; the second also says why (readError), and is never written. */
+async function toMeeting(id: string, folder: string, read: MeetingFileRead): Promise<Meeting | null> {
+  if (read.kind === 'no-folder') return null
+  const defaults = defaultMeeting(id, (folderIdToDate(id) ?? new Date()).toISOString())
+  if (read.kind === 'ok') return normalizeMeeting(read.data, defaults)
+  defaults.audio = await detectAudio(folder)
+  if (read.kind === 'unreadable') {
+    defaults.readError = read.error
+    defaults.readErrorKind = read.transient ? 'unavailable' : 'damaged'
   }
-  if (!info.isDirectory()) return null
-
-  const metaPath = join(folder, 'meeting.json')
-  try {
-    const raw = await readFile(metaPath, 'utf8')
-    const parsed = JSON.parse(raw) as Partial<Meeting>
-    const createdAt = parsed.createdAt ?? folderIdToDate(id)?.toISOString() ?? info.birthtime.toISOString()
-    // Merge over defaults so older/partial files stay valid.
-    return { ...defaultMeeting(id, createdAt), ...parsed, id }
-  } catch {
-    // No (or invalid) meeting.json -> synthesize from folder contents.
-    const createdAt = folderIdToDate(id)?.toISOString() ?? info.birthtime.toISOString()
-    const synthesized = defaultMeeting(id, createdAt)
-    synthesized.audio = await detectAudio(folder)
-    return synthesized
-  }
+  return defaults
 }
 
 /** `folder`: where the meeting is, when that need not be in the records folder of now (a recording
  *  keeps its folder when the records folder is changed while it runs). */
 export async function getMeeting(id: string, folder?: string): Promise<Meeting | null> {
-  return readMeeting(id, folder)
+  if (!isMeetingId(id)) return null
+  const dir = folder ?? meetingFolder(id)
+  return toMeeting(id, dir, await readMeetingFile(dir))
 }
 
-export async function listMeetings(): Promise<Meeting[]> {
-  const dir = await ensureRecordsDir()
-  let entries: string[]
+/** When the records folder last could not be read, for the log: the window lists the meetings on
+ *  every change, so a missing drive is logged once a minute, not each time. */
+let lastListFailureLogged = 0
+
+/** Every meeting in the records folder, newest first: only folders named as a meeting id. When the
+ *  records folder cannot be read (a drive that is not there): an empty list, or with `strict` an
+ *  error (the local API answers 500, as an empty list would tell a bot there is nothing to do). */
+export async function listMeetings(opts: { strict?: boolean } = {}): Promise<Meeting[]> {
+  let names: string[]
   try {
-    entries = await readdir(dir)
-  } catch {
+    names = await readdir(await ensureRecordsDir())
+  } catch (e) {
+    if (Date.now() - lastListFailureLogged >= 60_000) {
+      lastListFailureLogged = Date.now()
+      log('warn', 'meetings: the records folder cannot be read:', errText(e))
+    }
+    if (opts.strict) throw new Error(`the records folder cannot be read: ${errText(e)}`)
     return []
   }
   const meetings: Meeting[] = []
-  for (const name of entries) {
-    const m = await readMeeting(name)
+  for (const name of names) {
+    if (!isMeetingId(name)) continue
+    const m = await getMeeting(name)
     if (m) meetings.push(m)
   }
   meetings.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
   return meetings
 }
 
-let tmpSeq = 0
+/** What a change of a meeting does with the record it gets: edits it in place (returns nothing),
+ *  returns the record to write, or returns false to leave meeting.json as it is. */
+export type MeetingChange = (meeting: Meeting) => Meeting | false | void | Promise<Meeting | false | void>
 
-/** Atomic write of meeting.json (temp file + rename). `folder`: as for getMeeting. */
-export async function writeMeeting(meeting: Meeting, folder = meetingFolder(meeting.id)): Promise<Meeting> {
-  await mkdir(folder, { recursive: true })
-  const target = join(folder, 'meeting.json')
-  // Unique per write: two overlapping writes must not share (and clobber/rename) one temp file.
-  const tmp = join(folder, `meeting.json.tmp-${process.pid}-${++tmpSeq}`)
-  await writeFile(tmp, JSON.stringify(meeting, null, 2), 'utf8')
-  await rename(tmp, target)
+/**
+ * The one way to change a meeting.json. Under the folder's lock (one change at a time in the app),
+ * reads the file again, lets `change` edit the record and writes it atomically. A change made
+ * meanwhile by another part of the app or by an external tool stays, as long as `change` touches
+ * only its own fields; fields the app does not know are kept.
+ * Returns the record as it is now, or null when the meeting folder is gone (deleted, moved): no
+ * folder is made again. A folder without meeting.json gets one, from what is in the folder.
+ * Throws MeetingUnreadableError, and writes nothing, when meeting.json is there but cannot be read.
+ * `folder`: as for getMeeting.
+ */
+export async function updateMeeting(
+  id: string,
+  change: MeetingChange,
+  opts: { folder?: string } = {}
+): Promise<Meeting | null> {
+  if (!isMeetingId(id)) throw new Error('invalid meeting id')
+  const folder = opts.folder ?? meetingFolder(id)
+  return withFolderLock(folder, async () => {
+    const read = await readMeetingFile(folder)
+    if (read.kind === 'unreadable') throw new MeetingUnreadableError(read.error, read.transient)
+    const meeting = await toMeeting(id, folder, read)
+    if (!meeting) return null
+    const result = await change(meeting)
+    if (result === false) return meeting
+    const next: Meeting = { ...(result ?? meeting), id }
+    await writeMeetingFile(folder, next)
+    return next
+  })
+}
+
+/** The meeting.json of a new recording, in the folder the recorder has just made. */
+export async function createMeeting(meeting: Meeting, folder = meetingFolder(meeting.id)): Promise<Meeting> {
+  await withFolderLock(folder, () => writeMeetingFile(folder, meeting))
   return meeting
 }
 
-export async function renameMeeting(id: string, title: string): Promise<Meeting | null> {
-  const meeting = await getMeeting(id)
-  if (!meeting) return null
-  meeting.title = title.trim() || id
-  return writeMeeting(meeting)
+/** At most this many characters of a title or a speaker name typed by the user. */
+const MAX_NAME_CHARS = 200
+
+/** One line, trimmed, of at most `max` characters (whole characters, not halves of an emoji). */
+export function oneLine(text: string, max = MAX_NAME_CHARS): string {
+  return [...text.replace(/\s+/g, ' ').trim()].slice(0, max).join('').trim()
 }
 
-export async function setSpeakerLabels(
-  id: string,
-  labels: Record<string, string>
-): Promise<Meeting | null> {
-  const meeting = await getMeeting(id)
-  if (!meeting) return null
-  meeting.speakers = { ...meeting.speakers, ...labels }
-  return writeMeeting(meeting)
+/** A title typed by the user. An empty one puts the folder id back. Either way an automatic title
+ *  never replaces it (titleSource 'user'); an unchanged title keeps its source. */
+export async function renameMeeting(id: string, title: string): Promise<Meeting | null> {
+  const t = typeof title === 'string' ? oneLine(title) : ''
+  return updateMeeting(id, (m) => {
+    const next = t || id
+    if (next === m.title) return false
+    m.title = next
+    m.titleSource = 'user'
+  })
+}
+
+export async function setSpeakerLabels(id: string, labels: Record<string, string>): Promise<Meeting | null> {
+  const clean: Record<string, string> = {}
+  if (labels && typeof labels === 'object') {
+    for (const [key, name] of Object.entries(labels)) {
+      if (typeof name === 'string') clean[key] = oneLine(name, 100)
+    }
+  }
+  return updateMeeting(id, (m) => {
+    m.speakers = { ...m.speakers, ...clean }
+  })
 }
 
 /** Read and parse a JSON artifact (transcript / diarized / notes meta) from a meeting folder. */
 export async function readArtifact(id: string, relPath: string): Promise<unknown | null> {
-  // Guard against path traversal — only allow simple file names within the folder.
-  if (relPath.includes('..') || relPath.includes('/') || relPath.includes('\\')) return null
+  // Only a file name inside the meeting's own folder.
+  if (!isMeetingId(id) || !isPlainFileName(relPath)) return null
   try {
     const raw = await readFile(join(meetingFolder(id), relPath), 'utf8')
     return JSON.parse(raw)
@@ -171,26 +247,73 @@ export async function readArtifact(id: string, relPath: string): Promise<unknown
   }
 }
 
-/** Delete a meeting folder (with path-traversal safety). */
-export async function deleteMeeting(id: string): Promise<boolean> {
-  const base = normalize(getRecordsDir())
-  const target = normalize(meetingFolder(id))
-  if (target === base || !target.startsWith(base + sep)) return false
-  // On Windows the renderer's <audio> can keep the recording file (mic.flac etc.) open. The renderer
-  // releases it just before calling delete, but the OS may free the handle a beat later — so retry a
-  // few times on EBUSY/EPERM instead of failing the whole delete on the first locked attempt.
-  for (let attempt = 0; ; attempt++) {
+/** Tries `act` up to 10 times, 200 ms apart: on Windows the window's <audio> can keep a recording
+ *  file open, and the OS may free the handle a beat after the window lets go of it. Returns the last
+ *  error's text, or null once it worked. */
+async function retried(act: () => Promise<void>): Promise<string | null> {
+  for (let attempt = 1; ; attempt++) {
     try {
-      await rm(target, { recursive: true, force: true })
-      return true
+      await act()
+      return null
     } catch (e) {
-      if (attempt >= 9) {
-        log('warn', `deleteMeeting: could not remove ${target}:`, e instanceof Error ? e.message : String(e))
-        return false
-      }
+      if (attempt >= 10) return errText(e)
       await new Promise((r) => setTimeout(r, 200))
     }
   }
+}
+
+/** Null when the records folder is there, else why not. A meeting folder that is not found on a
+ *  drive or share that is not connected now was not deleted, so a delete must not say it was. */
+async function recordsDirError(): Promise<string | null> {
+  try {
+    if ((await stat(getRecordsDir())).isDirectory()) return null
+    return 'the records folder is not a folder'
+  } catch (e) {
+    return errText(e)
+  }
+}
+
+/** Moves a meeting's folder to the Recycle Bin; a refused move is tried again for about 2 s (see
+ *  retried). Returns null when done (or already gone), else why not; a folder with no Recycle Bin
+ *  (a network share) cannot go there at all (see deleteMeetingPermanently). */
+export async function deleteMeeting(id: string): Promise<string | null> {
+  if (!isMeetingId(id)) return 'invalid meeting id'
+  const target = meetingFolder(id)
+  try {
+    await stat(target)
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      // Gone, unless the records folder itself is not there now (a drive or share not connected):
+      // then nothing was deleted.
+      const rootError = await recordsDirError()
+      if (rootError) log('warn', `deleteMeeting: the records folder cannot be reached for ${id}:`, rootError)
+      return rootError
+    }
+    // Not reachable (a network share that does not answer): it was not deleted, say so.
+    log('warn', `deleteMeeting: cannot reach ${id}:`, errText(e))
+    return errText(e)
+  }
+  const error = await retried(() => shell.trashItem(target))
+  if (error) log('warn', `deleteMeeting: could not move ${id} to the Recycle Bin:`, error)
+  return error
+}
+
+/** Deletes a meeting's folder for good, after the user agreed to it because the Recycle Bin did not
+ *  take it. Returns null when done (or already gone), else why not. */
+export async function deleteMeetingPermanently(id: string): Promise<string | null> {
+  if (!isMeetingId(id)) return 'invalid meeting id'
+  const target = meetingFolder(id)
+  // rm with force reports a folder it does not find as done, also on a drive that is not connected.
+  const rootError = await recordsDirError()
+  if (rootError) {
+    log('warn', `deleteMeeting: the records folder cannot be reached for ${id}:`, rootError)
+    return rootError
+  }
+  const error = await retried(() => rm(target, { recursive: true, force: true }))
+  if (error) log('warn', `deleteMeeting: could not delete ${id}:`, error)
+  else log('info', `deleteMeeting: ${id} deleted for good (the Recycle Bin did not take it)`)
+  return error
 }
 
 export async function setProcessed(
@@ -198,10 +321,9 @@ export async function setProcessed(
   processed: boolean,
   by: string | null = 'app'
 ): Promise<Meeting | null> {
-  const meeting = await getMeeting(id)
-  if (!meeting) return null
-  meeting.processed = processed
-  meeting.processedAt = processed ? new Date().toISOString() : null
-  meeting.processedBy = processed ? by : null
-  return writeMeeting(meeting)
+  return updateMeeting(id, (m) => {
+    m.processed = processed
+    m.processedAt = processed ? new Date().toISOString() : null
+    m.processedBy = processed ? by : null
+  })
 }

@@ -67,6 +67,10 @@ export interface Meeting {
   schemaVersion: number
   id: string // folder name == timestamp, stable id
   title: string
+  /** Who gave the title: 'auto' (made from the transcript by the language model, may be made again)
+   *  or 'user' (renamed by hand: an automatic title never replaces it). Absent while the title is
+   *  still the folder id, and in files written before this field existed. */
+  titleSource?: 'auto' | 'user'
   createdAt: string // ISO 8601 with timezone
   durationSec: number
   language: string | null
@@ -81,6 +85,14 @@ export interface Meeting {
   processedAt: string | null
   processedBy: string | null
   tags: string[]
+  /** Never in the file: set by the app (and its local API) on a meeting whose meeting.json is there
+   *  but cannot be read. The rest of the record then comes from the folder, and the app writes
+   *  nothing to that meeting.json until it is fixed or removed by hand. */
+  readError?: string
+  /** With readError: 'damaged' when the file holds no meeting record (fix or delete it), 'unavailable'
+   *  when it could not be read at all right now (locked by another program, a cloud file not
+   *  downloaded): it may be fine, try again later. */
+  readErrorKind?: 'damaged' | 'unavailable'
 }
 
 export const MEETING_SCHEMA_VERSION = 1
@@ -108,9 +120,13 @@ export interface AppSettings {
   // ASR device for the ONNX Parakeet engine: 'cpu' (lightweight default, no GPU) or
   // 'gpu' (onnxruntime-gpu + CUDA, ~7x faster on long meetings, larger one-time install).
   asrDevice: 'cpu' | 'gpu'
-  // Speech enhancement (DPDFNet, ONNX/CPU) applied before recognition — for dictation and meeting
-  // transcription (NOT diarization). Off by default; helps in noisy rooms, no effect on clean audio.
-  denoiseEnabled: boolean
+  // "Me / Others" in the plain transcript, from the loudness of the microphone and meeting tracks
+  // (no extra install, seconds). Off by default until it is measured on real calls.
+  speakersFromTracks: boolean
+  // Minutes without a request after which the speech recognition worker is stopped to give its
+  // memory back (about 3.5 GB of video memory on the GPU); 0 keeps it running. A dictation after
+  // that waits for the model to load again.
+  asrIdleUnloadMin: number
   // Meeting notes (iteration 3).
   notesProvider: NotesProvider
   // Legacy single model (kept for migration). New code reads notesModels[notesProvider].
@@ -126,6 +142,9 @@ export interface AppSettings {
   autoTranscribe: boolean
   autoDiarize: boolean
   autoNotes: boolean
+  // A short title made from the transcript (or the notes) by the LLM above, for a meeting whose title
+  // is still its date. Sends a part of the transcript to the provider, so off by default.
+  autoTitles: boolean
   // Dictation (push-to-talk voice typing).
   dictationEnabled: boolean
   dictateHotkey: HotkeyBinding
@@ -154,6 +173,27 @@ export interface AppSettings {
 }
 
 export type NotesProvider = 'deepseek' | 'openrouter' | 'mistral'
+
+/** The settings that hold secrets. The window never gets them (only their last 4 characters, in
+ *  PublicSettings), and writes a new one only through settings:setSecret. */
+export type SecretSettingKey = 'notesApiKey' | 'notesApiKeys' | 'hfToken'
+
+/** The settings as the window gets them. */
+export interface PublicSettings extends Omit<AppSettings, SecretSettingKey> {
+  /** For each provider with an API key: its last 4 characters ('' for a key too short to show any). */
+  notesApiKeyTails: Partial<Record<NotesProvider, string>>
+  /** The last 4 characters of the Hugging Face token ('' when too short to show); null: none. */
+  hfTokenTail: string | null
+}
+
+/** A change of the settings from the window: never a secret. */
+export type SettingsPatch = Partial<Omit<AppSettings, SecretSettingKey>>
+
+/** A secret written from the window (it is never read back): the API key of one LLM provider, or
+ *  the Hugging Face token. An empty value removes it. */
+export type SecretUpdate =
+  | { kind: 'apiKey'; provider: NotesProvider; value: string }
+  | { kind: 'hfToken'; value: string }
 
 /** One model from the OpenRouter catalog, for the model picker. Prices are USD per 1M tokens;
  *  null when the provider publishes no fixed price (routers such as openrouter/auto). */
@@ -445,7 +485,44 @@ export interface MlState {
   progress: number | null // 0..1 during setup, else null
 }
 
-export type JobKind = 'transcript' | 'diarizedTranscript' | 'notes'
+export type JobKind = 'transcript' | 'diarizedTranscript' | 'notes' | 'title'
+
+/** What making one title gave: the title, or why there is none (translated, for the window).
+ *  kept: no new title was written, the meeting keeps the one it has (it has a title, or it was
+ *  renamed while the request ran). tooShort: the meeting has too little text to name, the date
+ *  stays. */
+export type TitleResult =
+  | { ok: true; title: string; kept?: boolean }
+  | { ok: false; error: string; tooShort?: boolean }
+
+/** How far the one-off titling of older meetings is (pushed to the window while it runs). */
+export interface TitleBackfillProgress {
+  done: number
+  total: number
+  titled: number
+  failed: number
+}
+
+/** What the one-off titling of older meetings did. */
+export interface TitleBackfillResult extends TitleBackfillProgress {
+  /** Left as they are: too little text to make a title from, or a title given meanwhile. */
+  skipped: number
+  cancelled: boolean
+  /** It stopped early after failures in a row: the last error (translated), e.g. no balance left. */
+  stoppedBy?: string
+}
+
+/** The one-off titling as the main process keeps it: the window reads it when Settings opens, and
+ *  every change is pushed to it. */
+export interface TitleBackfillState {
+  running: boolean
+  /** While it runs: how far it is. */
+  progress: TitleBackfillProgress | null
+  /** What the last run did, until the next one starts. */
+  result: TitleBackfillResult | null
+  /** The last run did not start or broke off: why (translated). */
+  error: string | null
+}
 
 export interface JobProgress {
   meetingId: string

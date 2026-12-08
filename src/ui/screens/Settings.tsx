@@ -4,6 +4,7 @@ import { useApp } from '../state/app'
 import { Button, Card, Spinner, Toggle } from '../components/ui'
 import { ModelPickerModal } from '../components/ModelPicker'
 import { cn } from '../lib/cn'
+import { ipcErrorText } from '../lib/errors'
 import { startLevelMonitor, type LevelMonitor } from '../recorder/monitor'
 import {
   audioEntries,
@@ -20,13 +21,22 @@ import { LOCALES, TRANSLATE_LANGUAGES } from '@shared/i18n'
 import { TTS_VOICES } from '@shared/tts-voices'
 import { DONATE_URL } from '@shared/links'
 import type {
-  AppSettings,
   DictationHistoryItem,
   DictationOutput,
   HotkeyBinding,
   HotkeyMode,
-  NotesProvider
+  NotesProvider,
+  PublicSettings,
+  SettingsPatch,
+  TitleBackfillResult,
+  TitleBackfillState
 } from '@shared/types'
+
+const PROVIDER_LABELS: Record<NotesProvider, string> = {
+  deepseek: 'DeepSeek',
+  openrouter: 'OpenRouter',
+  mistral: 'Mistral'
+}
 
 function Section({
   title,
@@ -109,6 +119,165 @@ function inputClass(): string {
   return 'app-no-drag w-64 rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-sm text-neutral-800 focus:border-accent-400 focus:outline-none dark:border-neutral-600 dark:bg-neutral-900 dark:text-neutral-100'
 }
 
+/**
+ * A secret (an API key, a token): typed or pasted, saved on Enter or when the field is left, and never
+ * shown back: the window gets only its last 4 characters. A saved one can be removed.
+ */
+function SecretField({
+  tail,
+  placeholder,
+  onSave
+}: {
+  /** Last 4 characters of the saved secret ('' when too short to show any); null or undefined: none. */
+  tail: string | null | undefined
+  placeholder: string
+  onSave: (value: string) => Promise<void>
+}): ReactNode {
+  const { t } = useApp()
+  const [draft, setDraft] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const saved = tail !== null && tail !== undefined
+  const save = async (value: string): Promise<void> => {
+    try {
+      await onSave(value)
+      setDraft('')
+      setError(null)
+    } catch (e) {
+      setError(ipcErrorText(e))
+    }
+  }
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <input
+        type="password"
+        autoComplete="off"
+        spellCheck={false}
+        className={inputClass()}
+        placeholder={saved ? t('field.secretReplace') : placeholder}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && draft.trim()) void save(draft)
+        }}
+        onBlur={() => {
+          if (draft.trim()) void save(draft)
+        }}
+      />
+      {saved && (
+        <span className="flex items-center gap-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+          ✓ {t('field.keySaved')}
+          {tail ? ` · …${tail}` : ''}
+          <button
+            className="font-normal text-neutral-400 hover:text-red-500 hover:underline"
+            onClick={() => {
+              if (window.confirm(t('field.secretRemoveConfirm'))) void save('')
+            }}
+          >
+            {t('field.secretRemove')}
+          </button>
+        </span>
+      )}
+      {error && <span className="text-xs text-red-500">{error}</span>}
+    </div>
+  )
+}
+
+/** The port of the local API: saved on Enter or when the field is left, and only a valid one
+ *  (1024-65535); otherwise the field says so and the port in use stays. */
+function PortField({ value, onSave }: { value: number; onSave: (port: number) => void }): ReactNode {
+  const { t } = useApp()
+  const [draft, setDraft] = useState(String(value))
+  useEffect(() => setDraft(String(value)), [value])
+  const n = Number(draft)
+  const valid = /^\d+$/.test(draft.trim()) && Number.isInteger(n) && n >= 1024 && n <= 65535
+  const commit = (): void => {
+    if (valid && n !== value) onSave(n)
+  }
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <input
+        inputMode="numeric"
+        className={cn(inputClass(), !valid && 'border-red-400 focus:border-red-400')}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit()
+          if (e.key === 'Escape') setDraft(String(value))
+        }}
+        onBlur={commit}
+      />
+      {!valid && <span className="text-xs text-red-500">{t('field.portInvalid')}</span>}
+    </div>
+  )
+}
+
+/** The one-off titling of meetings still named by their date: asks first (in a dialog of the main
+ *  process, with the count and the provider), then shows how far it is and can be stopped. */
+function BackfillTitles(): ReactNode {
+  const { t } = useApp()
+  // Kept by the main process (it goes on while Settings is closed): read when this opens, then pushed.
+  const [state, setState] = useState<TitleBackfillState | null>(null)
+  const [startError, setStartError] = useState<string | null>(null)
+  // From the click until the question is answered (and through the run): a second click starts nothing.
+  const [starting, setStarting] = useState(false)
+  useEffect(() => {
+    let pushed = false
+    const off = window.api.transcription.onBackfillState((s) => {
+      pushed = true
+      setState(s)
+    })
+    void window.api.transcription.backfillState().then((s) => {
+      if (!pushed) setState(s)
+    })
+    return off
+  }, [])
+  const summary = (r: TitleBackfillResult): string =>
+    r.total === 0
+      ? t('title.backfillNone')
+      : r.stoppedBy
+        ? t('title.backfillStopped', { titled: r.titled, error: r.stoppedBy })
+        : t(r.cancelled ? 'title.backfillCancelled' : 'title.backfillDone', {
+            titled: r.titled,
+            failed: r.failed,
+            skipped: r.skipped
+          })
+  const start = async (): Promise<void> => {
+    if (starting) return
+    setStarting(true)
+    setStartError(null)
+    try {
+      await window.api.transcription.backfillTitles()
+    } catch (e) {
+      setStartError(ipcErrorText(e))
+    } finally {
+      setStarting(false)
+    }
+  }
+  const running = state?.running ?? false
+  const progress = state?.progress ?? null
+  const message = startError ?? state?.error ?? (state?.result ? summary(state.result) : null)
+  return (
+    <div className="flex flex-col items-end gap-1">
+      {running ? (
+        <div className="flex items-center gap-2">
+          <Spinner className="h-4 w-4" />
+          <span className="text-xs tabular-nums text-neutral-500">
+            {progress ? t('title.backfillRunning', { done: progress.done, total: progress.total }) : ''}
+          </span>
+          <Button variant="secondary" onClick={() => void window.api.transcription.cancelBackfill()}>
+            {t('title.backfillCancel')}
+          </Button>
+        </div>
+      ) : (
+        <Button variant="secondary" disabled={starting} onClick={() => void start()}>
+          {t('title.backfill')}
+        </Button>
+      )}
+      {!running && message && <span className="max-w-xs text-right text-xs text-neutral-500">{message}</span>}
+    </div>
+  )
+}
+
 function LevelBar({ value, label }: { value: number; label: string }): ReactNode {
   return (
     <div className="flex items-center gap-2">
@@ -135,7 +304,7 @@ const HOTKEY_FIELDS: { key: HotkeySetting; label: string }[] = [
 
 /** Every hotkey except `self`, named by its field: a field refuses keys another one already uses. */
 function otherHotkeys(
-  settings: AppSettings,
+  settings: PublicSettings,
   self: HotkeySetting,
   t: (key: string) => string
 ): { name: string; keys: number[] }[] {
@@ -311,7 +480,7 @@ function HistoryList(): ReactNode {
 function DictationSection(): ReactNode {
   const { settings, updateSettings, t } = useApp()
   if (!settings) return null
-  const set = (patch: Partial<AppSettings>): void => void updateSettings(patch)
+  const set = (patch: SettingsPatch): void => void updateSettings(patch)
   return (
     <>
       <Section title={t('section.dictation')}>
@@ -411,7 +580,7 @@ function DictationSection(): ReactNode {
 }
 
 export function SettingsScreen(): ReactNode {
-  const { settings, updateSettings, t } = useApp()
+  const { settings, updateSettings, setSecret, refreshSettings, t } = useApp()
   const [version, setVersion] = useState('')
   useEffect(() => void window.api.app.getVersion().then(setVersion), [])
   // Audio devices with Windows' role entries ('default', 'communications'), kept up to date.
@@ -477,7 +646,7 @@ export function SettingsScreen(): ReactNode {
     )
   }
 
-  const set = (patch: Partial<AppSettings>): void => void updateSettings(patch)
+  const set = (patch: SettingsPatch): void => void updateSettings(patch)
 
   // Microphone choices: Windows' 'Default' and 'Communications' roles, named after the device each one
   // points to now, then the devices themselves. A chosen device that is not connected stays shown.
@@ -594,10 +763,20 @@ export function SettingsScreen(): ReactNode {
               ]}
             />
           </Row>
-          <Row label={t('field.denoise')} hint={t('denoise.hint')}>
+          <Row label={t('field.speakersFromTracks')} hint={t('speakersFromTracks.hint')}>
             <Toggle
-              checked={settings.denoiseEnabled}
-              onChange={(v) => set({ denoiseEnabled: v })}
+              checked={settings.speakersFromTracks}
+              onChange={(v) => set({ speakersFromTracks: v })}
+            />
+          </Row>
+          <Row label={t('field.asrIdleUnload')} hint={t('asrIdleUnload.hint')}>
+            <Segmented<string>
+              value={String(settings.asrIdleUnloadMin)}
+              onChange={(v) => set({ asrIdleUnloadMin: Number(v) })}
+              options={[0, 10, 15, 30].map((n) => ({
+                value: String(n),
+                label: n === 0 ? t('asrIdleUnload.never') : t('asrIdleUnload.min', { n })
+              }))}
             />
           </Row>
           {monitoring && (
@@ -722,7 +901,6 @@ export function SettingsScreen(): ReactNode {
                     {provider === 'openrouter' && pickerOpen && (
                       <ModelPickerModal
                         current={modelValue}
-                        apiKey={settings.notesApiKeys?.openrouter ?? ''}
                         onPick={setModel}
                         onClose={() => setPickerOpen(false)}
                       />
@@ -733,35 +911,15 @@ export function SettingsScreen(): ReactNode {
             </div>
           </Row>
           <Row label={t('field.apiKey')}>
-            <div className="flex flex-col items-end gap-1">
-              <input
-                type="password"
-                className={inputClass()}
-                placeholder={t('placeholder.providerKey')}
-                value={settings.notesApiKeys?.[settings.notesProvider] ?? ''}
-                onChange={(e) =>
-                  set({
-                    notesApiKeys: {
-                      ...settings.notesApiKeys,
-                      // Trim: a key pasted from a web page often carries a stray space/newline,
-                      // which the provider then rejects as invalid (401).
-                      [settings.notesProvider]: e.target.value.trim() || undefined
-                    }
-                  })
-                }
-              />
-              {(() => {
-                // Show the last 4 chars of the *saved* key so it's always clear which key is
-                // actually active (the field itself is masked). Mirrors how providers show "…1234".
-                const k = settings.notesApiKeys?.[settings.notesProvider]?.trim()
-                if (!k) return null
-                return (
-                  <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                    ✓ {t('field.keySaved')} · …{k.slice(-4)}
-                  </span>
-                )
-              })()}
-            </div>
+            {/* Write-only: the window never gets the key, only its last 4 characters, so it is
+                always clear which key is active. Main trims it (a key pasted from a web page often
+                carries a stray space or line break, which the provider rejects as invalid). */}
+            <SecretField
+              key={settings.notesProvider}
+              tail={settings.notesApiKeyTails[settings.notesProvider]}
+              placeholder={t('placeholder.providerKey')}
+              onSave={(value) => setSecret({ kind: 'apiKey', provider: settings.notesProvider, value })}
+            />
           </Row>
         </Section>
 
@@ -790,12 +948,10 @@ export function SettingsScreen(): ReactNode {
 
         <Section title={t('section.diarization')} description={t('section.diarization.desc')}>
           <Row label={t('field.hfToken')}>
-            <input
-              type="password"
-              className={inputClass()}
+            <SecretField
+              tail={settings.hfTokenTail}
               placeholder="hf_..."
-              value={settings.hfToken ?? ''}
-              onChange={(e) => set({ hfToken: e.target.value || null })}
+              onSave={(value) => setSecret({ kind: 'hfToken', value })}
             />
           </Row>
         </Section>
@@ -809,6 +965,15 @@ export function SettingsScreen(): ReactNode {
           </Row>
           <Row label={t('field.autoNotes')}>
             <Toggle checked={settings.autoNotes} onChange={(v) => set({ autoNotes: v })} />
+          </Row>
+          <Row
+            label={t('field.autoTitles', { provider: PROVIDER_LABELS[settings.notesProvider] })}
+            hint={t('autoTitles.hint')}
+          >
+            <Toggle checked={settings.autoTitles} onChange={(v) => set({ autoTitles: v })} />
+          </Row>
+          <Row label={t('title.backfillLabel')} hint={t('title.backfillHint')}>
+            <BackfillTitles />
           </Row>
         </Section>
 
@@ -842,8 +1007,9 @@ export function SettingsScreen(): ReactNode {
               <Button
                 variant="secondary"
                 onClick={async () => {
+                  // The main process stores the folder it was given; only read the settings again.
                   const dir = await window.api.settings.chooseRecordsDir()
-                  if (dir) void updateSettings({ recordsDir: dir })
+                  if (dir) void refreshSettings()
                 }}
               >
                 {t('common.change')}
@@ -860,7 +1026,7 @@ export function SettingsScreen(): ReactNode {
             <select
               className={selectClass()}
               value={settings.language}
-              onChange={(e) => set({ language: e.target.value as AppSettings['language'] })}
+              onChange={(e) => set({ language: e.target.value as PublicSettings['language'] })}
             >
               <option value="system">{t('opt.themeSystem')}</option>
               {LOCALES.map((l) => (
@@ -895,12 +1061,7 @@ export function SettingsScreen(): ReactNode {
           </Row>
           {settings.localApiEnabled && (
             <Row label={`${t('field.port')} (127.0.0.1:${settings.localApiPort})`}>
-              <input
-                type="number"
-                className={inputClass()}
-                value={settings.localApiPort}
-                onChange={(e) => set({ localApiPort: Number(e.target.value) || 47800 })}
-              />
+              <PortField value={settings.localApiPort} onSave={(port) => set({ localApiPort: port })} />
             </Row>
           )}
         </Section>

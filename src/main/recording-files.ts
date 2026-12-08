@@ -8,6 +8,7 @@ import { basename, join } from 'node:path'
 import type { Meeting, MeetingAudio } from '@shared/types'
 import type { WavWriter } from './audio/wav-writer'
 import type { TrackOutcome } from './track-health'
+import { parseMeetingJson } from './meeting-file'
 import { log } from './logger'
 
 /** Text bounded before it goes into main.log or meeting.json (renderer-supplied, or an error). */
@@ -58,8 +59,8 @@ export function writeTrackHealthSync(folder: string, tracks: MeetingAudio['track
   const file = join(folder, 'meeting.json')
   const tmp = `${file}.tmp-${process.pid}-session-end`
   try {
-    const meeting = JSON.parse(readFileSync(file, 'utf8')) as Meeting
-    if (!meeting?.audio || typeof meeting.audio !== 'object') return
+    const meeting = parseMeetingJson(readFileSync(file)) as unknown as Meeting
+    if (!meeting.audio || typeof meeting.audio !== 'object') return
     meeting.audio = { ...meeting.audio, tracks }
     writeFileSync(tmp, JSON.stringify(meeting, null, 2), 'utf8')
     renameSync(tmp, file)

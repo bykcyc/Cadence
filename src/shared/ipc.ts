@@ -5,12 +5,13 @@ export const IPC = {
   // settings
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
+  settingsSetSecret: 'settings:setSecret', // (SecretUpdate) -> PublicSettings; secrets are write-only
   chooseRecordsDir: 'app:chooseRecordsDir',
   getVersion: 'app:getVersion',
   copyText: 'app:copyText',
   openLogs: 'app:openLogs',
   openExternal: 'app:openExternal', // open an https URL in the default browser
-  llmGetModels: 'llm:getModels', // (apiKey) -> LlmModelInfo[] (OpenRouter catalog)
+  llmGetModels: 'llm:getModels', // () -> LlmModelInfo[] (OpenRouter catalog, with the stored key)
 
   // recording control (UI/tray -> main orchestrator)
   recordingGet: 'recording:get',
@@ -24,6 +25,11 @@ export const IPC = {
   mlStatusEvent: 'ml:status', // main -> renderer (push)
   transcribeRun: 'transcribe:run', // (meetingId, { diarize })
   notesRun: 'notes:run', // (meetingId)
+  titleRun: 'title:run', // (meetingId) -> TitleResult: make the title again, also over one typed by the user
+  titleBackfill: 'title:backfill', // () -> TitleBackfillResult | null: titles for every meeting still named by its date
+  titleBackfillCancel: 'title:backfillCancel',
+  titleBackfillState: 'title:backfillState', // () -> TitleBackfillState
+  titleBackfillStateEvent: 'title:backfillStateChanged', // main -> renderer (push): TitleBackfillState
   jobProgressEvent: 'job:progress', // main -> renderer (push)
   readArtifact: 'meetings:readArtifact', // (meetingId, relPath) -> JSON
   setSpeakerLabels: 'meetings:setSpeakers', // (meetingId, labels)

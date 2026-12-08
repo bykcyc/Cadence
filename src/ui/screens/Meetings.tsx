@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   AudioLines,
   ChevronLeft,
@@ -14,7 +14,8 @@ import {
   AlertCircle,
   CheckCircle2,
   Circle,
-  Trash2
+  Trash2,
+  Sparkles
 } from 'lucide-react'
 import type {
   ArtifactState,
@@ -24,11 +25,12 @@ import type {
   TranscriptPartial,
   TranscriptSegment
 } from '@shared/types'
-import { currentApiKey } from '@shared/notes'
+import { currentModel, hasApiKey } from '@shared/notes'
 import { useApp, jobKey } from '../state/app'
-import { formatDuration, formatDateTime, formatRelativeDay, formatTimeRanges } from '../lib/format'
+import { formatDuration, formatDateTime, formatRelativeDay, formatTime, formatTimeRanges } from '../lib/format'
 import { mediaUrl } from '../lib/media'
 import { cn } from '../lib/cn'
+import { ipcErrorText } from '../lib/errors'
 import { Badge, Button, Card, IconButton, Spinner, Toggle } from '../components/ui'
 import { TrackBadges } from '../components/TrackBadges'
 
@@ -42,6 +44,159 @@ function isBusy(status: string | undefined): boolean {
  *  spinner forever. Without one (fresh window), fall back to the stored status. */
 function jobBusy(job: { status: string } | undefined, stored: string): boolean {
   return job ? isBusy(job.status) : isBusy(stored)
+}
+
+/** This meeting is the recording that is running or being saved: Delete, Transcribe and Rename stay
+ *  off until it is saved (main refuses them too). */
+function useLive(meeting: Meeting): boolean {
+  const { recording } = useApp()
+  return recording.status !== 'idle' && recording.meetingId === meeting.id
+}
+
+/** Why the meeting.json of a meeting cannot be read, for the user, or null when it can: damaged
+ *  (fix or delete it), or not readable right now (locked, a cloud file not downloaded). */
+function readErrorText(meeting: Meeting, t: (key: string, vars?: Record<string, string>) => string): string | null {
+  if (meeting.readError === undefined) return null
+  const key = meeting.readErrorKind === 'unavailable' ? 'meeting.unavailable' : 'meeting.unreadable'
+  return t(key, { reason: meeting.readError })
+}
+
+/** Why the meeting cannot be changed now (for a tooltip), or null: it is the recording that is
+ *  running or being saved, or its meeting.json cannot be read (main refuses both too). Delete and
+ *  Open folder stay available for an unreadable one. */
+function useEditBlock(meeting: Meeting): string | null {
+  const { t } = useApp()
+  const live = useLive(meeting)
+  if (live) return t('tip.live')
+  return readErrorText(meeting, t)
+}
+
+/** Renaming a meeting in place. The draft starts from the title shown when editing begins, and a
+ *  draft left as it was renames nothing: a title made meanwhile (automatic title, a bot) stays, and
+ *  is not marked as typed by the user. */
+function useTitleEditor(meeting: Meeting): {
+  editing: boolean
+  draft: string
+  setDraft: (v: string) => void
+  start: () => void
+  save: () => Promise<void>
+  cancel: () => void
+} {
+  const { refreshMeetings } = useApp()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(meeting.title)
+  const from = useRef(meeting.title)
+  // Ends at the first of Enter, Escape or blur (the input's blur can follow the other two).
+  const open = useRef(false)
+  const start = (): void => {
+    from.current = meeting.title
+    open.current = true
+    setDraft(meeting.title)
+    setEditing(true)
+  }
+  const cancel = (): void => {
+    open.current = false
+    setEditing(false)
+  }
+  const save = async (): Promise<void> => {
+    if (!open.current) return
+    open.current = false
+    setEditing(false)
+    const trimmed = draft.trim()
+    if (!trimmed || trimmed === from.current || trimmed === meeting.title) return
+    try {
+      await window.api.meetings.rename(meeting.id, trimmed)
+    } catch (e) {
+      console.warn('rename failed:', ipcErrorText(e))
+    }
+    await refreshMeetings()
+  }
+  return { editing, draft, setDraft, start, save, cancel }
+}
+
+/** A job works on this meeting (transcript, speakers, notes or title, queued or running): Delete
+ *  stays off until it ends (main refuses it too). */
+function useJobsBusy(meeting: Meeting): boolean {
+  const { jobs } = useApp()
+  return (['transcript', 'diarizedTranscript', 'notes', 'title'] as const).some((k) =>
+    jobBusy(jobs[jobKey(meeting.id, k)], k === 'title' ? 'none' : meeting.artifacts[k].status)
+  )
+}
+
+/** Marks next to a title: "auto" when the language model made it, a warning when meeting.json cannot
+ *  be read, a spinner while a title is being made. */
+function TitleMarks({ meeting }: { meeting: Meeting }): ReactNode {
+  const { jobs, t } = useApp()
+  const making = jobBusy(jobs[jobKey(meeting.id, 'title')], 'none')
+  return (
+    <>
+      {meeting.titleSource === 'auto' && (
+        <span
+          title={t('title.autoTip')}
+          className="shrink-0 rounded bg-accent-50 px-1.5 py-px text-[10px] font-medium text-accent-600 dark:bg-accent-500/15 dark:text-accent-300"
+        >
+          {t('title.auto')}
+        </span>
+      )}
+      {meeting.readError !== undefined && (
+        <span
+          title={readErrorText(meeting, t) ?? undefined}
+          className="inline-flex shrink-0 items-center gap-1 rounded bg-red-50 px-1.5 py-px text-[10px] font-medium text-red-600 dark:bg-red-500/15 dark:text-red-300"
+        >
+          <AlertCircle className="h-3 w-3" />
+          {t(meeting.readErrorKind === 'unavailable' ? 'meeting.unavailableBadge' : 'meeting.readErrorBadge')}
+        </span>
+      )}
+      {making && <Spinner className="h-3.5 w-3.5 shrink-0" />}
+    </>
+  )
+}
+
+/** "Make the title again" (with the language model, also over a title typed by the user). An error
+ *  is shown in the button's tooltip and next to it until the next try. */
+function RegenerateTitle({ meeting, compact }: { meeting: Meeting; compact?: boolean }): ReactNode {
+  const { jobs, settings, refreshMeetings, t } = useApp()
+  const [error, setError] = useState<string | null>(null)
+  const blocked = useEditBlock(meeting)
+  const making = jobBusy(jobs[jobKey(meeting.id, 'title')], 'none')
+  const hasText =
+    meeting.artifacts.transcript.status === 'done' ||
+    meeting.artifacts.diarizedTranscript.status === 'done' ||
+    meeting.artifacts.notes.status === 'done'
+  const keyMissing = !(settings && hasApiKey(settings))
+  const disabled = blocked !== null || making || !hasText || keyMissing
+  const tip = blocked
+    ? blocked
+    : !hasText
+      ? t('tip.needTranscript')
+      : keyMissing
+        ? t('notes.needApiKey')
+        : (error ?? t('title.regenerate'))
+  const run = async (): Promise<void> => {
+    setError(null)
+    const r = await window.api.transcription.runTitle(meeting.id).catch((e: unknown) => ({
+      ok: false as const,
+      error: ipcErrorText(e)
+    }))
+    if (!r.ok) setError(r.error)
+    await refreshMeetings()
+  }
+  return (
+    <span className="inline-flex items-center gap-1">
+      <IconButton
+        className={cn(compact && 'h-6 w-6', error && 'text-red-500')}
+        title={tip}
+        disabled={disabled}
+        onClick={(e) => {
+          e.stopPropagation()
+          void run()
+        }}
+      >
+        <Sparkles className={compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} />
+      </IconButton>
+      {error && !compact && <span className="max-w-[16rem] truncate text-xs text-red-500" title={error}>{error}</span>}
+    </span>
+  )
 }
 
 type Filter = 'all' | 'unprocessed' | 'processed'
@@ -73,6 +228,7 @@ export function MeetingsScreen(): ReactNode {
 
 function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
   const { runTranscription, runNotes, jobs, settings, t } = useApp()
+  const blocked = useEditBlock(meeting)
   const hasTranscript =
     meeting.artifacts.transcript.status === 'done' ||
     meeting.artifacts.diarizedTranscript.status === 'done'
@@ -99,7 +255,7 @@ function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
       icon: Users,
       artifact: meeting.artifacts.diarizedTranscript,
       run: () => runTranscription(meeting.id, true),
-      title: settings?.hfToken ? undefined : t('tip.needHfToken')
+      title: settings?.hfTokenTail != null ? undefined : t('tip.needHfToken')
     },
     {
       key: 'notes',
@@ -125,8 +281,8 @@ function RowActions({ meeting }: { meeting: Meeting }): ReactNode {
         return (
           <button
             key={it.key}
-            title={partial ? t('transcript.partialTip') : it.title}
-            disabled={running || it.disabled}
+            title={blocked ?? (partial ? t('transcript.partialTip') : it.title)}
+            disabled={running || it.disabled || blocked !== null}
             onClick={(e) => {
               e.stopPropagation()
               void it.run()
@@ -250,19 +406,10 @@ function EmptyState(): ReactNode {
 
 function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void }): ReactNode {
   const { refreshMeetings, t } = useApp()
-  const [editing, setEditing] = useState(false)
-  const [title, setTitle] = useState(meeting.title)
-
-  const save = async (): Promise<void> => {
-    setEditing(false)
-    const trimmed = title.trim()
-    if (trimmed && trimmed !== meeting.title) {
-      await window.api.meetings.rename(meeting.id, trimmed)
-      await refreshMeetings()
-    } else {
-      setTitle(meeting.title)
-    }
-  }
+  const { editing, draft, setDraft, start, save, cancel } = useTitleEditor(meeting)
+  const live = useLive(meeting)
+  const blocked = useEditBlock(meeting)
+  const jobsBusy = useJobsBusy(meeting)
 
   return (
     <div
@@ -277,26 +424,28 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
         {editing ? (
           <input
             autoFocus
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void save()
-              if (e.key === 'Escape') {
-                setTitle(meeting.title)
-                setEditing(false)
-              }
+              if (e.key === 'Escape') cancel()
             }}
             onBlur={() => void save()}
             className="w-full rounded-md border border-accent-400 bg-white px-2 py-1 text-sm font-medium text-neutral-900 focus:outline-none dark:bg-neutral-900 dark:text-white"
           />
         ) : (
-          <div className="truncate text-sm font-medium text-neutral-900 dark:text-neutral-100">
-            {meeting.title}
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm font-medium text-neutral-900 dark:text-neutral-100">
+              {meeting.title}
+            </span>
+            <TitleMarks meeting={meeting} />
           </div>
         )}
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500">
-          <span>{formatRelativeDay(meeting.createdAt)}</span>
+          <span>
+            {formatRelativeDay(meeting.createdAt)}, {formatTime(meeting.createdAt)}
+          </span>
           <span className="text-neutral-300 dark:text-neutral-600">•</span>
           <span className="inline-flex items-center gap-1 tabular-nums">
             <Clock className="h-3 w-3" />
@@ -309,13 +458,20 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
       <RowActions meeting={meeting} />
 
       <button
-        title={meeting.processed ? t('meetings.unmarkProcessed') : t('meetings.markProcessed')}
+        title={
+          meeting.readError !== undefined
+            ? (blocked ?? undefined)
+            : meeting.processed
+              ? t('meetings.unmarkProcessed')
+              : t('meetings.markProcessed')
+        }
+        disabled={meeting.readError !== undefined}
         onClick={(e) => {
           e.stopPropagation()
           void window.api.meetings.setProcessed(meeting.id, !meeting.processed).then(refreshMeetings)
         }}
         className={cn(
-          'app-no-drag flex h-8 w-8 items-center justify-center rounded-lg transition-colors',
+          'app-no-drag flex h-8 w-8 items-center justify-center rounded-lg transition-colors disabled:opacity-40',
           meeting.processed
             ? 'text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-500/10'
             : 'text-neutral-300 hover:bg-neutral-200/70 hover:text-neutral-500 dark:text-neutral-600 dark:hover:bg-neutral-700/70'
@@ -329,11 +485,16 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
       </button>
 
       <div className="flex items-center gap-1">
+        <RegenerateTitle meeting={meeting} compact />
         <IconButton
-          title={t('common.rename')}
+          title={blocked ?? t('common.rename')}
+          disabled={blocked !== null}
+          // The input's blur saves the draft before this click; a click on Check must not open it again.
+          onMouseDown={(e) => editing && e.preventDefault()}
           onClick={(e) => {
             e.stopPropagation()
-            setEditing(true)
+            if (editing) void save()
+            else start()
           }}
         >
           {editing ? <Check className="h-4 w-4" /> : <Pencil className="h-4 w-4" />}
@@ -348,7 +509,8 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: () => void 
           <FolderOpen className="h-4 w-4" />
         </IconButton>
         <IconButton
-          title={t('common.delete')}
+          title={live ? t('tip.live') : jobsBusy ? t('tip.busyDelete') : t('common.delete')}
+          disabled={live || jobsBusy}
           className="hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-500/10"
           onClick={(e) => {
             e.stopPropagation()
@@ -425,6 +587,7 @@ function AudioPlayer({ meeting }: { meeting: Meeting }): ReactNode {
         <>
           <audio
             key={current.file}
+            data-meeting-player=""
             controls
             src={mediaUrl(meeting.id, current.file)}
             className="w-full"
@@ -442,19 +605,10 @@ function AudioPlayer({ meeting }: { meeting: Meeting }): ReactNode {
 
 function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => void }): ReactNode {
   const { refreshMeetings, t } = useApp()
-  const [title, setTitle] = useState(meeting.title)
-  const [editing, setEditing] = useState(false)
-
-  const save = async (): Promise<void> => {
-    setEditing(false)
-    const trimmed = title.trim()
-    if (trimmed && trimmed !== meeting.title) {
-      await window.api.meetings.rename(meeting.id, trimmed)
-      await refreshMeetings()
-    } else {
-      setTitle(meeting.title)
-    }
-  }
+  const { editing, draft, setDraft, start, save, cancel } = useTitleEditor(meeting)
+  const live = useLive(meeting)
+  const blocked = useEditBlock(meeting)
+  const jobsBusy = useJobsBusy(meeting)
 
   return (
     <div className="flex h-full flex-col">
@@ -466,14 +620,11 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
           {editing ? (
             <input
               autoFocus
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void save()
-                if (e.key === 'Escape') {
-                  setTitle(meeting.title)
-                  setEditing(false)
-                }
+                if (e.key === 'Escape') cancel()
               }}
               onBlur={() => void save()}
               className="w-full rounded-md border border-accent-400 bg-white px-2 py-1 text-lg font-semibold text-neutral-900 focus:outline-none dark:bg-neutral-900 dark:text-white"
@@ -481,16 +632,19 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
           ) : (
             <h1
               className="flex items-center gap-2 truncate text-lg font-semibold text-neutral-900 dark:text-white"
-              onDoubleClick={() => setEditing(true)}
+              onDoubleClick={() => blocked === null && start()}
             >
-              {meeting.title}
+              <span className="truncate">{meeting.title}</span>
+              <TitleMarks meeting={meeting} />
               <IconButton
                 className="h-6 w-6"
-                title={t('common.rename')}
-                onClick={() => setEditing(true)}
+                title={blocked ?? t('common.rename')}
+                disabled={blocked !== null}
+                onClick={start}
               >
                 <Pencil className="h-3.5 w-3.5" />
               </IconButton>
+              <RegenerateTitle meeting={meeting} compact />
             </h1>
           )}
           <div className="flex flex-wrap items-center gap-2">
@@ -502,6 +656,7 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
           {t('detail.processed')}
           <Toggle
             checked={meeting.processed}
+            disabled={meeting.readError !== undefined}
             onChange={(v) =>
               void window.api.meetings.setProcessed(meeting.id, v).then(refreshMeetings)
             }
@@ -513,7 +668,8 @@ function MeetingDetail({ meeting, onBack }: { meeting: Meeting; onBack: () => vo
         </Button>
         <Button
           variant="ghost"
-          title={t('detail.delete')}
+          title={live ? t('tip.live') : jobsBusy ? t('tip.busyDelete') : t('detail.delete')}
+          disabled={live || jobsBusy}
           className="text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10"
           onClick={async () => {
             releaseAudioHandles() // free the recording's audio file so delete isn't blocked
@@ -576,6 +732,7 @@ function MiniMarkdown({ text }: { text: string }): ReactNode {
 
 function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
   const { runNotes, jobs, settings, t } = useApp()
+  const blocked = useEditBlock(meeting)
   const [notes, setNotes] = useState<string | null>(null)
   const n = meeting.artifacts.notes
   const job = jobs[jobKey(meeting.id, 'notes')]
@@ -601,19 +758,21 @@ function NotesSection({ meeting }: { meeting: Meeting }): ReactNode {
           {t('notes.title')}
           {/* Show the currently-configured model (updates when you change provider/model),
               not the historical artifact model that produced the existing notes. */}
-          {settings?.notesModel && (
-            <span className="text-xs font-normal text-neutral-400">{settings.notesModel}</span>
+          {settings && currentModel(settings) && (
+            <span className="text-xs font-normal text-neutral-400">{currentModel(settings)}</span>
           )}
         </div>
         <Button
           variant="primary"
-          disabled={running || !hasTranscript}
+          disabled={running || !hasTranscript || blocked !== null}
           title={
-            !hasTranscript
-              ? t('tip.needTranscript')
-              : !(settings && currentApiKey(settings))
-                ? t('notes.needApiKey')
-                : ''
+            blocked
+              ? blocked
+              : !hasTranscript
+                ? t('tip.needTranscript')
+                : !(settings && hasApiKey(settings))
+                  ? t('notes.needApiKey')
+                  : ''
           }
           onClick={() => void runNotes(meeting.id)}
         >
@@ -690,6 +849,7 @@ function MlBanner(): ReactNode {
 
 function SpeakerChips({ meeting, speakers }: { meeting: Meeting; speakers: string[] }): ReactNode {
   const { refreshMeetings } = useApp()
+  const blocked = useEditBlock(meeting)
   const [editing, setEditing] = useState<string | null>(null)
   const [value, setValue] = useState('')
 
@@ -697,7 +857,11 @@ function SpeakerChips({ meeting, speakers }: { meeting: Meeting; speakers: strin
     setEditing(null)
     const v = value.trim()
     if (v && v !== meeting.speakers[key]) {
-      await window.api.meetings.setSpeakers(meeting.id, { [key]: v })
+      try {
+        await window.api.meetings.setSpeakers(meeting.id, { [key]: v })
+      } catch (e) {
+        console.warn('renaming a speaker failed:', ipcErrorText(e))
+      }
       await refreshMeetings()
     }
   }
@@ -725,11 +889,13 @@ function SpeakerChips({ meeting, speakers }: { meeting: Meeting; speakers: strin
             />
           ) : (
             <button
+              disabled={blocked !== null}
+              title={blocked ?? undefined}
               onClick={() => {
                 setEditing(s)
                 setValue(meeting.speakers[s] ?? s)
               }}
-              className="font-medium hover:underline"
+              className="font-medium hover:underline disabled:no-underline"
             >
               {meeting.speakers[s] ?? s}
             </button>
@@ -748,7 +914,17 @@ function speakerColor(speaker: string): string {
   return SPEAKER_COLORS[hash % SPEAKER_COLORS.length]
 }
 
+/** Moves the meeting's player to `sec` and plays from there (a click on a time in the transcript). */
+function playFrom(sec: number): void {
+  const player = document.querySelector<HTMLAudioElement>('audio[data-meeting-player]')
+  if (!player || !Number.isFinite(sec)) return
+  player.currentTime = Math.max(0, sec)
+  void player.play().catch(() => {})
+  player.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+}
+
 function TranscriptView({ file, meeting }: { file: TranscriptFile; meeting: Meeting }): ReactNode {
+  const { t } = useApp()
   const speakers = [...new Set(file.segments.map((s) => s.speaker))]
   // Single speaker = a one-stream transcript (e.g. bleed) — drop the speaker column entirely.
   const single = speakers.length <= 1
@@ -765,9 +941,14 @@ function TranscriptView({ file, meeting }: { file: TranscriptFile; meeting: Meet
                   {meeting.speakers[seg.speaker] ?? seg.speaker}
                 </div>
               )}
-              <div className="text-[11px] tabular-nums text-neutral-400">
+              <button
+                type="button"
+                onClick={() => playFrom(seg.start)}
+                title={t('audio.playFrom')}
+                className="text-[11px] tabular-nums text-neutral-400 hover:text-accent-500 hover:underline"
+              >
                 {formatDuration(seg.start)}
-              </div>
+              </button>
             </div>
             <div className="min-w-0 flex-1 break-words text-sm leading-relaxed text-neutral-800 dark:text-neutral-100">
               {seg.text}
@@ -800,6 +981,7 @@ function PartialNotice({ partial }: { partial: TranscriptPartial }): ReactNode {
 
 function TranscriptSection({ meeting }: { meeting: Meeting }): ReactNode {
   const { runTranscription, jobs, settings, t } = useApp()
+  const blocked = useEditBlock(meeting)
   const [tab, setTab] = useState<'transcript' | 'diarized'>('transcript')
   const [plain, setPlain] = useState<TranscriptFile | null>(null)
   const [diar, setDiar] = useState<TranscriptFile | null>(null)
@@ -854,7 +1036,8 @@ function TranscriptSection({ meeting }: { meeting: Meeting }): ReactNode {
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Button
             variant="primary"
-            disabled={tRunning}
+            disabled={tRunning || blocked !== null}
+            title={blocked ?? ''}
             onClick={() => {
               setTab('transcript')
               void runTranscription(meeting.id, false)
@@ -879,8 +1062,8 @@ function TranscriptSection({ meeting }: { meeting: Meeting }): ReactNode {
           </select>
           <Button
             variant="secondary"
-            disabled={dRunning}
-            title={settings?.hfToken ? '' : t('tip.needHfToken')}
+            disabled={dRunning || blocked !== null}
+            title={blocked ?? (settings?.hfTokenTail != null ? '' : t('tip.needHfToken'))}
             onClick={() => {
               setTab('diarized')
               void runTranscription(meeting.id, true, numSpeakers)

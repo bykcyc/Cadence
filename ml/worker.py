@@ -144,6 +144,14 @@ def _diarize_stream(pipe, audio_path: str, kwargs: dict) -> Iterator[str]:
         except Exception as e:  # noqa: BLE001
             holder["error"] = str(e)
         finally:
+            # Give the video memory of this run back (the pipeline's weights stay loaded): PyTorch
+            # keeps its peak, about 4 GB on a long meeting, cached until the process ends, and the
+            # speech model or a dictation may need it next.
+            if DEVICE == "cuda":
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:  # noqa: BLE001
+                    pass
             q.put(None)  # sentinel: work finished
 
     threading.Thread(target=run, daemon=True).start()

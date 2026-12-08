@@ -19,6 +19,16 @@ const GAP = 1.2 // seconds of silence that splits an utterance
 const SENTENCE_MIN_CHARS = 80
 const SENTENCE_END = /[.!?…]["»)'`]*$/
 
+/** The speech engine gives each word a start only: the worker stretches the end to the next word's
+ *  start, so across a pause of 10 s a word "lasts" 10 s, and no pause is ever seen. A word is taken
+ *  to end at most this long after it starts. */
+export const MAX_WORD_SEC = 0.6
+
+/** The end of a word for grouping and speaker matching (see MAX_WORD_SEC). */
+export function wordEnd(w: Word): number {
+  return Math.max(w.start, Math.min(w.end, w.start + MAX_WORD_SEC))
+}
+
 /** True when `cur` already reads as a long-enough complete sentence and should be closed off. */
 function sentenceBreak(cur: TranscriptSegment): boolean {
   return cur.text.length >= SENTENCE_MIN_CHARS && SENTENCE_END.test(cur.text)
@@ -31,9 +41,9 @@ export function groupWords(words: Word[], speaker: string): TranscriptSegment[] 
   for (const w of words) {
     if (!cur || w.start - cur.end > GAP || sentenceBreak(cur)) {
       if (cur) out.push(cur)
-      cur = { speaker, start: w.start, end: w.end, text: w.word }
+      cur = { speaker, start: w.start, end: wordEnd(w), text: w.word }
     } else {
-      cur.end = w.end
+      cur.end = wordEnd(w)
       cur.text += ' ' + w.word
     }
   }
@@ -52,9 +62,9 @@ export function groupTaggedWords(words: TaggedWord[]): TranscriptSegment[] {
   for (const w of sorted) {
     if (!cur || cur.speaker !== w.speaker || w.start - cur.end > GAP || sentenceBreak(cur)) {
       if (cur) out.push(cur)
-      cur = { speaker: w.speaker, start: w.start, end: w.end, text: w.word }
+      cur = { speaker: w.speaker, start: w.start, end: wordEnd(w), text: w.word }
     } else {
-      cur.end = w.end
+      cur.end = wordEnd(w)
       cur.text += ' ' + w.word
     }
   }
@@ -62,12 +72,15 @@ export function groupTaggedWords(words: TaggedWord[]): TranscriptSegment[] {
   return out
 }
 
-/** Assign each word to the diarization speaker whose turn overlaps it most. */
+/** Assign each word to the diarization speaker whose turn overlaps it most; a word in no turn (a
+ *  pause of the diarization) gets the nearest turn. The overlap of two disjoint spans is minus the
+ *  gap between them, so the largest overlap is also the nearest turn. */
 export function assignSpeaker(word: Word, diar: DiarSeg[]): string {
   let best = diar[0]?.speaker ?? 'spk_1'
-  let bestOverlap = -1
+  let bestOverlap = -Infinity
+  const end = wordEnd(word)
   for (const seg of diar) {
-    const overlap = Math.min(word.end, seg.end) - Math.max(word.start, seg.start)
+    const overlap = Math.min(end, seg.end) - Math.max(word.start, seg.start)
     if (overlap > bestOverlap) {
       bestOverlap = overlap
       best = seg.speaker

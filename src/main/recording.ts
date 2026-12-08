@@ -18,7 +18,8 @@ import type {
 import { recordingStore } from './state'
 import { getMainWindow, onRendererGone } from './windows'
 import { getSettings } from './settings'
-import { meetingFolder, defaultMeeting, writeMeeting, getMeeting } from './meetings'
+import { meetingFolder, defaultMeeting, createMeeting, updateMeeting, getMeeting } from './meetings'
+import { maybeAutoTitle } from './jobs/title'
 import { WavWriter } from './audio/wav-writer'
 import { transcodeToFlac, mixTracks, ffmpegTimeoutMs } from './audio/ffmpeg'
 import { broadcast } from './broadcast'
@@ -74,7 +75,7 @@ let session: ActiveSession | null = null
 /** A start that is still preparing its folder and files, so it has no session yet. A Stop in that
  *  window (the tray offers Stop while starting, the window's button after a few seconds) marks it
  *  cancelled, and the start then cleans up instead of recording anyway. */
-let preparing: { cancelled: boolean; folder: string } | null = null
+let preparing: { cancelled: boolean; folder: string; meetingId: string } | null = null
 
 /** The app is quitting (saveRecordingForQuit ran): no new start, no automatic processing. */
 let quitting = false
@@ -782,6 +783,8 @@ export async function startRecording(): Promise<void> {
   const now = new Date()
   const meetingId = formatTimestampId(now)
   const folder = meetingFolder(meetingId)
+  // Known from here on: the window keeps Delete, Transcribe and Rename off for this meeting.
+  recordingStore.set({ meetingId })
   const micWriter = new WavWriter(join(folder, 'mic.wav'), sampleRate)
   const systemWriter = new WavWriter(join(folder, 'system.wav'), sampleRate)
   // A track that stops being written (disk full, drive gone): tell the user, once for both tracks,
@@ -808,7 +811,7 @@ export async function startRecording(): Promise<void> {
     await removeUnusedFolder(folder)
     recordingStore.set({ status: 'idle', meetingId: null, startedAt: null, durationSec: 0 })
   }
-  const prep = { cancelled: false, folder }
+  const prep = { cancelled: false, folder, meetingId }
   preparing = prep
   try {
     await mkdir(folder, { recursive: true })
@@ -818,7 +821,7 @@ export async function startRecording(): Promise<void> {
 
     const meeting = defaultMeeting(meetingId, now.toISOString())
     meeting.audio = { mic: 'mic.wav', system: 'system.wav', mixed: null, format: 'wav', sampleRate }
-    await writeMeeting(meeting)
+    await createMeeting(meeting, folder)
   } catch (e) {
     // Log it, and don't leave the status at "starting": that blocked every later start.
     log('error', `recorder: could not prepare ${meetingId}:`, errText(e))
@@ -946,6 +949,12 @@ export function isRecordingFolder(folder: string): boolean {
   return live !== undefined && samePath(live, folder)
 }
 
+/** The meeting of the recording that is running, starting or being saved now: it is not deleted,
+ *  transcribed or renamed until it is saved (the window keeps those off; this is the check behind). */
+export function isLiveMeeting(id: string): boolean {
+  return session?.meetingId === id || preparing?.meetingId === id
+}
+
 /** What a quit would cut short now: a recording (also one starting), its saving, or nothing. */
 export function recordingInProgress(): 'recording' | 'saving' | null {
   if (session?.finalizing || recordingStore.get().status === 'stopping') return 'saving'
@@ -1019,16 +1028,17 @@ export async function saveRecordingForQuit(): Promise<void> {
 }
 
 /** Writes the recording's length, and the track health when there is one, into its meeting.json,
- *  re-read first so that nothing else changes. In the session's own folder, also if the records
- *  folder was changed meanwhile. Returns the seconds written. */
+ *  re-read first (under the meeting's lock) so that nothing else changes. In the session's own
+ *  folder, also if the records folder was changed meanwhile. Returns the seconds written. */
 async function saveDuration(
   s: ActiveSession,
   durationSec: number,
   tracks: MeetingAudio['tracks']
 ): Promise<number> {
-  const meeting =
-    (await getMeeting(s.meetingId, s.folder)) ?? defaultMeeting(s.meetingId, new Date(s.startedAtMs).toISOString())
-  await writeMeeting(withTrackHealth(meeting, durationSec, tracks), s.folder)
+  const meeting = await updateMeeting(s.meetingId, (m) => withTrackHealth(m, durationSec, tracks), {
+    folder: s.folder
+  })
+  if (!meeting) throw new Error('the recording folder is gone')
   return meeting.durationSec
 }
 
@@ -1186,12 +1196,14 @@ async function finalizeSession(s: ActiveSession, reason: string): Promise<void> 
       if (mixDone) mixed = mixedName
     }
 
-    // 3) Save. meeting.json is read only now, not before the steps above (they take a while after
-    //    a long recording): a rename or a "processed" mark made meanwhile must not be reverted.
-    const meeting =
-      (await getMeeting(s.meetingId, s.folder)) ?? defaultMeeting(s.meetingId, new Date(s.startedAtMs).toISOString())
+    // 3) Save. meeting.json is read only now (under the meeting's lock), not before the steps above
+    //    (they take a while after a long recording): a rename or a "processed" mark made meanwhile
+    //    must not be reverted.
     const audio = { mic: micFinal, system: systemFinal, mixed, format, sampleRate: s.sampleRate }
-    await writeMeeting(finishedMeeting(meeting, durationSec, audio, tracks), s.folder)
+    const meeting = await updateMeeting(s.meetingId, (m) => finishedMeeting(m, durationSec, audio, tracks), {
+      folder: s.folder
+    })
+    if (!meeting) throw new Error('the recording folder is gone')
     const wavs = [
       { track: 'mic' as const, file: micWav },
       { track: 'system' as const, file: sysWav }
@@ -1249,6 +1261,8 @@ async function finalizeSession(s: ActiveSession, reason: string): Promise<void> 
         }
         await runNotes(s.meetingId)
       }
+      // Last: the title (if that is on), from the notes when they were made, else from the transcript.
+      await maybeAutoTitle(s.meetingId)
     } catch (err) {
       log('error', `recorder: auto-processing failed for ${s.meetingId}:`, errText(err, true))
     }

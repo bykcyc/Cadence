@@ -42,13 +42,13 @@ vi.mock('../settings', () => ({
 vi.mock('../logger', () => ({
   log: (...args: unknown[]) => h.logged.push(args.map(String).join(' '))
 }))
-vi.mock('../meetings', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../meetings')>()
+vi.mock('../meeting-file', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../meeting-file')>()
   return {
     ...real,
-    writeMeeting: async (...args: Parameters<typeof real.writeMeeting>) => {
-      const out = await real.writeMeeting(...args)
-      h.afterWrite?.(args[1] ?? real.meetingFolder(args[0].id))
+    writeMeetingFile: async (...args: Parameters<typeof real.writeMeetingFile>) => {
+      const out = await real.writeMeetingFile(...args)
+      h.afterWrite?.(args[0])
       return out
     }
   }
@@ -475,4 +475,85 @@ describe('startup repair (integration, real ffmpeg)', () => {
     expect(readMeeting(folder)).toMatchObject({ title: 'Old place', durationSec: 1, audio: { mic: 'mic.flac' } })
     expect(existsSync(join(records(), id))).toBe(false)
   }, 60_000)
+})
+
+describe('job recovery at startup', () => {
+  const roots: string[] = []
+  beforeEach(() => {
+    h.root = mkdtempSync(join(tmpdir(), 'cadence-jobs-'))
+    roots.push(h.root)
+    mkdirSync(join(h.root, 'userData'), { recursive: true })
+    mkdirSync(join(h.root, 'Records'), { recursive: true })
+    h.logged.length = 0
+    h.afterWrite = null
+  })
+  afterAll(() => {
+    for (const r of roots) rmSync(r, { recursive: true, force: true })
+  })
+
+  /** Fresh modules: the startup gate (busy.ts) opens once per module instance. */
+  async function fresh(): Promise<{
+    recover: typeof import('./recover')
+    busy: typeof import('./busy')
+    meetings: typeof import('../meetings')
+  }> {
+    vi.resetModules()
+    return { recover: await import('./recover'), busy: await import('./busy'), meetings: await import('../meetings') }
+  }
+
+  /** A meeting whose transcript a run cut short left "running", with its temp audio. */
+  async function leftover(meetings: typeof import('../meetings')): Promise<{ id: string; dir: string }> {
+    const id = '2026-12-01_10-00-00'
+    const dir = join(h.root, 'Records', id)
+    mkdirSync(dir, { recursive: true })
+    const m = meetings.defaultMeeting(id, '2026-12-01T09:00:00.000Z')
+    m.artifacts.transcript = { status: 'running', path: null }
+    await meetings.createMeeting(m)
+    writeFileSync(join(dir, '_asr16.wav'), 'synthetic')
+    return { id, dir }
+  }
+
+  const statusOf = (dir: string): string =>
+    JSON.parse(readFileSync(join(dir, 'meeting.json'), 'utf8')).artifacts.transcript.status
+
+  it('fixes what a cut-off run left, also for a meeting a waiting job holds, then lets jobs go', async () => {
+    const { recover, busy, meetings } = await fresh()
+    const { id, dir } = await leftover(meetings)
+    // A job started from the window before the recovery is over: it waits, and is no leftover.
+    const release = busy.markBusy(id)
+    let through = false
+    const waiting = busy.waitForJobRecovery().then(() => {
+      through = true
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(through).toBe(false)
+    expect(await recover.recoverInterruptedJobs()).toBe(true) // changed: the window list is refreshed
+    await waiting
+    expect(through).toBe(true)
+    expect(statusOf(dir)).toBe('error')
+    expect(existsSync(join(dir, '_asr16.wav'))).toBe(false)
+    release()
+  })
+
+  it('opens the gate even when the records folder cannot be listed', async () => {
+    const { recover, busy } = await fresh()
+    rmSync(join(h.root, 'Records'), { recursive: true, force: true })
+    writeFileSync(join(h.root, 'Records'), 'a file where the folder should be')
+    expect(await recover.recoverInterruptedJobs()).toBe(false)
+    await busy.waitForJobRecovery(1)
+    expect(busy.recoveryWaitExpired()).toBe(false)
+    expect(h.logged.join('\n')).toContain('could not list meetings')
+  })
+
+  it('leaves a meeting with a job alone once jobs stopped waiting for it', async () => {
+    const { recover, busy, meetings } = await fresh()
+    const { id, dir } = await leftover(meetings)
+    const release = busy.markBusy(id)
+    await busy.waitForJobRecovery(1) // the wait runs out: jobs go ahead
+    expect(busy.recoveryWaitExpired()).toBe(true)
+    expect(await recover.recoverInterruptedJobs()).toBe(false)
+    expect(statusOf(dir)).toBe('running')
+    expect(existsSync(join(dir, '_asr16.wav'))).toBe(true)
+    release()
+  })
 })

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
+  assignSpeaker,
   groupWords,
   normalizeDiarSegments,
   groupTaggedWords,
@@ -56,6 +57,51 @@ describe('groupWords', () => {
     )
     expect(segs).toHaveLength(1) // all short → one line (under the min length)
     expect(segs[0].text).toBe('Hi. Yo. Sup.')
+  })
+})
+
+describe('word ends (the worker stretches each to the next word)', () => {
+  // As the worker writes them: every end is the next word's start, across any pause.
+  const stretched = [
+    { start: 0.0, end: 0.4, word: 'one' },
+    { start: 0.4, end: 0.88, word: 'two' },
+    { start: 0.88, end: 11.2, word: 'three.' },
+    { start: 11.2, end: 11.6, word: 'four' },
+    { start: 11.6, end: 11.9, word: 'five' }
+  ]
+
+  it('sees the pause after a stretched word and splits there', () => {
+    const segs = groupWords(stretched, 'speaker')
+    expect(segs.map((s) => s.text)).toEqual(['one two three.', 'four five'])
+    expect(segs[0].end).toBeCloseTo(1.48) // 0.88 + 0.6, not 11.2
+  })
+
+  it('does the same for tagged words', () => {
+    const segs = groupTaggedWords(stretched.map((w) => ({ ...w, speaker: 'spk_1' })))
+    expect(segs).toHaveLength(2)
+  })
+})
+
+describe('assignSpeaker', () => {
+  const turns = [
+    { start: 0, end: 5, speaker: 'spk_1' },
+    { start: 20, end: 30, speaker: 'spk_2' }
+  ]
+
+  it('takes the turn that overlaps the word most', () => {
+    expect(assignSpeaker({ start: 1, end: 1.3, word: 'a' }, turns)).toBe('spk_1')
+    expect(assignSpeaker({ start: 25, end: 25.3, word: 'b' }, turns)).toBe('spk_2')
+  })
+
+  it('gives a word outside every turn the nearest one, not the first', () => {
+    expect(assignSpeaker({ start: 17, end: 17.5, word: 'c' }, turns)).toBe('spk_2')
+    expect(assignSpeaker({ start: 18.5, end: 19.2, word: 'd' }, turns)).toBe('spk_2')
+    expect(assignSpeaker({ start: 7, end: 7.4, word: 'e' }, turns)).toBe('spk_1')
+  })
+
+  it('judges a stretched word by its first 0.6 s', () => {
+    // Stretched over the pause into spk_2's turn: it was said right after spk_1's turn.
+    expect(assignSpeaker({ start: 5.2, end: 24, word: 'f' }, turns)).toBe('spk_1')
   })
 })
 

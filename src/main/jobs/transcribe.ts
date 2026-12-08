@@ -10,13 +10,14 @@ import type {
   TranscriptPartial,
   TranscriptSegment
 } from '@shared/types'
-import { getMeeting, writeMeeting, meetingFolder } from '../meetings'
+import { getMeeting, updateMeeting, meetingErrorText, meetingFolder } from '../meetings'
 import { getSettings } from '../settings'
-import { toMono16kWav, mixToMono16kWav } from '../audio/ffmpeg'
+import { toMono16kWav, mixToMono16kWav, ffmpegPath, ffmpegTimeoutMs } from '../audio/ffmpeg'
+import { filePowers } from '../audio/track-energy'
+import { splitByTracks, type TrackLabel } from '../track-speakers'
 import {
   transcribeAudio,
   diarizeAudio,
-  denoiseAudio,
   isShuttingDown,
   workerTail
 } from '../ml-manager'
@@ -34,6 +35,9 @@ import {
 import { broadcast } from '../broadcast'
 import { log } from '../logger'
 import { mt } from '../i18n'
+import { markBusy, waitForJobRecovery } from './busy'
+import { maybeAutoTitle } from './title'
+import { detectLanguage } from '../language'
 
 /** Format of asr-words.json. Version 2 records failed chunks (`partial`). Version 1 (written
  *  before that) did not, so a gap in it can't be told from a complete result. */
@@ -75,39 +79,22 @@ function progress(
   broadcast(IPC.jobProgressEvent, { meetingId, kind, status, message, percent })
 }
 
-// meeting.json is read-modify-written; the "queued" mark of one job can land while another job of
-// the same meeting is writing its result. Serialize this module's updates per meeting so neither
-// update is lost (a lost "done" would leave the meeting looking busy).
-const meetingLocks = new Map<string, Promise<void>>()
-
-function withMeetingLock<T>(meetingId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = meetingLocks.get(meetingId) ?? Promise.resolve()
-  const run = prev.then(fn, fn)
-  const tail = run.then(
-    () => {},
-    () => {}
-  )
-  meetingLocks.set(meetingId, tail)
-  void tail.then(() => {
-    if (meetingLocks.get(meetingId) === tail) meetingLocks.delete(meetingId)
-  })
-  return run
-}
-
 type ArtifactPatch = Partial<Meeting['artifacts']['transcript']>
 
+/** Changes the status of one artifact in meeting.json (read again under the meeting's lock, so a
+ *  change made meanwhile, such as the "queued" mark of another job, is kept). `also` changes other
+ *  fields in the same write. */
 async function setArtifact(
   meetingId: string,
   kind: 'transcript' | 'diarizedTranscript',
-  patch: ArtifactPatch | ((current: Meeting['artifacts']['transcript']) => ArtifactPatch | null)
+  patch: ArtifactPatch | ((current: Meeting['artifacts']['transcript']) => ArtifactPatch | null),
+  also?: (meeting: Meeting) => void
 ): Promise<void> {
-  await withMeetingLock(meetingId, async () => {
-    const meeting = await getMeeting(meetingId)
-    if (!meeting) return
+  await updateMeeting(meetingId, (meeting) => {
     const p = typeof patch === 'function' ? patch(meeting.artifacts[kind]) : patch
-    if (!p) return
+    if (!p) return false
     meeting.artifacts[kind] = { ...meeting.artifacts[kind], ...p }
-    await writeMeeting(meeting)
+    also?.(meeting)
   })
   broadcast(IPC.meetingsChangedEvent)
 }
@@ -121,9 +108,7 @@ function defaultLabel(speaker: string): string {
 }
 
 async function ensureSpeakerLabels(meetingId: string, speakers: string[]): Promise<void> {
-  await withMeetingLock(meetingId, async () => {
-    const meeting = await getMeeting(meetingId)
-    if (!meeting) return
+  await updateMeeting(meetingId, (meeting) => {
     let changed = false
     for (const s of speakers) {
       if (!meeting.speakers[s]) {
@@ -131,21 +116,33 @@ async function ensureSpeakerLabels(meetingId: string, speakers: string[]): Promi
         changed = true
       }
     }
-    if (changed) await writeMeeting(meeting)
+    return changed ? undefined : false
   })
+}
+
+export interface TranscriptionOptions {
+  numSpeakers?: number
+  /** Started by the user (not by the steps after a recording, which make the title themselves at
+   *  their end): once the transcript is done, an automatic title is made if that is on. */
+  autoTitle?: boolean
 }
 
 /** Queue transcription (and optional diarization) for one meeting; resolves when it has finished. */
 export async function runTranscription(
   meetingId: string,
   diarize: boolean,
-  numSpeakers?: number
+  opts: TranscriptionOptions = {}
 ): Promise<void> {
   const key = jobKey(meetingId, diarize)
   if (inFlight.has(key)) return
   inFlight.add(key)
+  const release = markBusy(meetingId)
   const kind = diarize ? 'diarizedTranscript' : 'transcript'
+  let done = false
   try {
+    // Statuses left over from a run that was cut short are fixed first (busy.ts, recover.ts).
+    progress(meetingId, kind, 'queued', mt('job.queued'))
+    await waitForJobRecovery()
     try {
       // An existing result stays visible (and usable for Notes) while a re-run waits its turn — the
       // live "queued" job event is what disables the button. Otherwise persist "queued".
@@ -155,18 +152,59 @@ export async function runTranscription(
     } catch (e) {
       log('warn', `could not mark ${meetingId} as queued:`, e instanceof Error ? e.message : String(e))
     }
-    progress(meetingId, kind, 'queued', mt('job.queued'))
-    await enqueue(() => transcribeNow(meetingId, diarize, numSpeakers))
+    await enqueue(async () => {
+      done = await transcribeNow(meetingId, diarize, opts.numSpeakers)
+    })
   } finally {
     inFlight.delete(key)
+    release()
+  }
+  if (done && opts.autoTitle) await maybeAutoTitle(meetingId)
+}
+
+/** "Me / Others" for the words from the loudness of the two tracks (track-speakers.ts): the words
+ *  said into the microphone louder than the echo of the meeting sound are "me". null when it cannot
+ *  be told (a live meeting with a silent meeting track, a silent microphone, no reliable echo
+ *  estimate, a track ffmpeg cannot read): the transcript is then one stream, as without it, and
+ *  main.log says why. */
+async function splitMeOthers(
+  meetingId: string,
+  folder: string,
+  mic: string,
+  system: string,
+  words: Word[],
+  durationSec: number
+): Promise<TrackLabel[] | null> {
+  try {
+    const timeout = ffmpegTimeoutMs(durationSec)
+    const [micPowers, sysPowers] = await Promise.all([
+      filePowers(ffmpegPath(), join(folder, mic), timeout),
+      filePowers(ffmpegPath(), join(folder, system), timeout)
+    ])
+    const r = splitByTracks(words, micPowers, sysPowers)
+    if (!r.ok) {
+      log('info', `transcription for ${meetingId}: no me/others split from the tracks (${r.reason})`)
+      return null
+    }
+    const me = r.labels.filter((l) => l === 'me').length
+    log(
+      'info',
+      `transcription for ${meetingId}: me/others from the tracks, ${me} of ${words.length} words "me" ` +
+        `(echo gain ${r.echo.gain.toExponential(2)}, lag ${r.echo.lag} frames, from ${r.echo.frames} frames)`
+    )
+    return r.labels
+  } catch (e) {
+    log('warn', `transcription for ${meetingId}: no me/others split, the tracks cannot be read:`, e instanceof Error ? e.message : String(e))
+    return null
   }
 }
 
+/** Runs one transcription; true when it finished with a transcript. */
 async function transcribeNow(
   meetingId: string,
   diarize: boolean,
   numSpeakers?: number
-): Promise<void> {
+): Promise<boolean> {
   const kind: JobKind = diarize ? 'diarizedTranscript' : 'transcript'
   const artifactKey = diarize ? 'diarizedTranscript' : 'transcript'
   const folder = meetingFolder(meetingId)
@@ -231,20 +269,7 @@ async function transcribeNow(
     if (cachedWords) {
       words = cachedWords
     } else {
-      let asrInput = asrWav as string
-      if (settings.denoiseEnabled) {
-        // Clean background noise before recognition (DPDFNet, CPU). Diarization below still uses
-        // the RAW asrWav — denoising can strip speaker cues. Fall back to raw on any error.
-        progress(meetingId, kind, 'running', mt('job.denoising'))
-        const enh = join(folder, '_asr16.enh.wav')
-        temps.push(enh)
-        try {
-          await denoiseAudio(asrInput, enh)
-          asrInput = enh
-        } catch (e) {
-          log('warn', 'denoise failed — using raw audio:', e instanceof Error ? e.message : String(e))
-        }
-      }
+      const asrInput = asrWav as string
       const msg = mt('job.recognize')
       progress(meetingId, kind, 'running', msg, 0)
       const r = await transcribeAudio(asrInput, (v) => progress(meetingId, kind, 'running', msg, v))
@@ -289,6 +314,7 @@ async function transcribeNow(
 
     let segments: TranscriptSegment[]
     const usedSpeakers = new Set<string>()
+    let tracksSplit = false
 
     if (diarize) {
       // Separate speakers by voice (pyannote) on the SAME mixed stream → who-said-what.
@@ -311,9 +337,20 @@ async function transcribeNow(
         usedSpeakers.add('speaker')
       }
     } else {
-      // Plain transcript: one chronological stream, single neutral speaker (no false me/them split).
-      segments = groupWords(words, 'speaker')
-      usedSpeakers.add('speaker')
+      // Plain transcript: one chronological stream with a single neutral speaker, or "Me / Others"
+      // from the two tracks when that is on and can be told (splitMeOthers).
+      const labels =
+        settings.speakersFromTracks && mic && system && words.length > 0
+          ? await splitMeOthers(meetingId, folder, mic, system, words, meeting.durationSec)
+          : null
+      if (labels) {
+        segments = groupTaggedWords(words.map((w, i) => ({ ...w, speaker: labels[i] })))
+        segments.forEach((s) => usedSpeakers.add(s.speaker))
+        tracksSplit = true
+      } else {
+        segments = groupWords(words, 'speaker')
+        usedSpeakers.add('speaker')
+      }
     }
 
     await ensureSpeakerLabels(meetingId, [...usedSpeakers])
@@ -321,11 +358,18 @@ async function transcribeNow(
     const labelsMeeting = await getMeeting(meetingId)
     const labels = labelsMeeting?.speakers ?? {}
 
+    // The language of the meeting: meeting.json's, else told from the words (the speech engine does
+    // not say). From the spoken text only: the speaker labels are in the language of the window.
+    const spoken = language ?? detectLanguage(segments.map((s) => s.text).join(' '))
     const file: TranscriptFile = {
-      language,
+      language: spoken,
       durationSec: meeting.durationSec,
       diarized: diarize,
-      engine: diarize ? 'parakeet-v3 + pyannote (local)' : 'parakeet-v3 (local)',
+      engine: diarize
+        ? 'parakeet-v3 + pyannote (local)'
+        : tracksSplit
+          ? 'parakeet-v3 + two tracks (local)'
+          : 'parakeet-v3 (local)',
       createdAt: new Date().toISOString(),
       ...(partial ? { partial } : {}),
       segments,
@@ -335,23 +379,31 @@ async function transcribeNow(
     const relPath = diarize ? 'transcript.diarized.json' : 'transcript.json'
     await writeFile(join(folder, relPath), JSON.stringify(file, null, 2), 'utf8')
 
-    await setArtifact(meetingId, artifactKey, {
-      status: 'done',
-      path: relPath,
-      engine: file.engine,
-      completedAt: new Date().toISOString(),
-      error: null,
-      // undefined drops a stale `partial: true` from an earlier run (JSON.stringify skips it)
-      partial: partial ? true : undefined
-    })
+    await setArtifact(
+      meetingId,
+      artifactKey,
+      {
+        status: 'done',
+        path: relPath,
+        engine: file.engine,
+        completedAt: new Date().toISOString(),
+        error: null,
+        // undefined drops a stale `partial: true` from an earlier run (JSON.stringify skips it)
+        partial: partial ? true : undefined
+      },
+      (m) => {
+        if (!m.language && spoken) m.language = spoken
+      }
+    )
     progress(meetingId, kind, 'done', mt('job.done'))
+    return true
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e)
+    const message = meetingErrorText(e)
     if (isShuttingDown()) {
       // The app is quitting and killed the engine under this job. Leave the status as it is: the next
       // start's recovery restores the previous result or marks it "interrupted" (localized).
       log('info', `transcription (${kind}) for ${meetingId} interrupted by app quit`)
-      return
+      return false
     }
     log('error', `transcription (${kind}) failed for ${meetingId}:`, message)
     // Never let a failed status write leave the job looking "running" forever.
@@ -359,6 +411,7 @@ async function transcribeNow(
       log('error', `could not record failure for ${meetingId}:`, String(err))
     )
     progress(meetingId, kind, 'error', message)
+    return false
   } finally {
     for (const t of temps) await rm(t, { force: true }).catch(() => {})
   }

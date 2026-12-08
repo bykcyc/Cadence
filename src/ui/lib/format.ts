@@ -43,6 +43,13 @@ export function formatDateTime(iso: string): string {
   })
 }
 
+/** The time of day of a moment: "14:05" (or "02:05 PM", as the UI language writes it). */
+export function formatTime(iso: string, locale: string = uiLocale()): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+}
+
 export function formatRelativeDay(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''

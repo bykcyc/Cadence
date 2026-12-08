@@ -1,0 +1,50 @@
+# Exact versions for the speech recognition environment on the GPU (onnx-gpu-venv).
+# The app installs with `uv pip install -c` this file and stamps the environment with its digest
+# (src/main/venv-stamp.ts): changing this file makes the app rebuild the environment at its next use.
+# onnxruntime-gpu 1.23.2: built for CUDA 12; 1.24.2-1.31.x cannot read the symlinked weights of a
+# Hugging Face cache, and 1.27+ is built for CUDA 13. The CUDA 12.9 / cuDNN 9.23 wheels are the
+# set that runs on the developer's RTX card. Made with:
+#   uv pip compile gpu.in -c <pins> --python-version 3.12 --python-platform x86_64-pc-windows-msvc
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+click==8.5.1
+colorama==0.4.6
+coloredlogs==15.0.1
+fastapi==0.165.2
+filelock==4.3.3
+flatbuffers==25.12.19
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.0
+httpcore==1.0.9
+httpx==0.29.0
+huggingface-hub==1.31.0
+humanfriendly==10.1
+idna==3.21
+mpmath==1.3.0
+numpy==2.5.5
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cuda-nvrtc-cu12==12.9.86
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-cudnn-cu12==9.23.0.39
+nvidia-cufft-cu12==11.4.1.4
+nvidia-curand-cu12==10.3.10.19
+nvidia-cusparse-cu12==12.5.10.65
+nvidia-nvjitlink-cu12==12.9.86
+onnx-asr==0.12.0
+onnxruntime-gpu==1.23.2
+opentelemetry-api==1.46.1
+packaging==26.4
+protobuf==7.36.2
+pydantic==2.14.4
+pydantic-core==2.50.5
+pyreadline3==3.5.6
+pyyaml==6.0.4
+starlette==1.10.0
+sympy==1.14.0
+tqdm==4.70.1
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.56.0

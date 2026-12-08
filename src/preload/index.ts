@@ -1,7 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC } from '@shared/ipc'
 import type {
-  AppSettings,
   CaptureAlert,
   DictationAudioMeta,
   DictationCaptureCommand,
@@ -15,17 +14,24 @@ import type {
   LlmModelInfo,
   Meeting,
   MlState,
+  PublicSettings,
   RecorderEvent,
   RecorderStartConfig,
   RecorderTrack,
-  RecordingState
+  RecordingState,
+  SecretUpdate,
+  SettingsPatch,
+  TitleBackfillResult,
+  TitleBackfillState,
+  TitleResult
 } from '@shared/types'
 
 const api = {
   settings: {
-    get: (): Promise<AppSettings> => ipcRenderer.invoke(IPC.settingsGet),
-    set: (patch: Partial<AppSettings>): Promise<AppSettings> =>
-      ipcRenderer.invoke(IPC.settingsSet, patch),
+    get: (): Promise<PublicSettings> => ipcRenderer.invoke(IPC.settingsGet),
+    set: (patch: SettingsPatch): Promise<PublicSettings> => ipcRenderer.invoke(IPC.settingsSet, patch),
+    /** Stores a secret (an API key, the HF token); it is never read back, only its last 4 characters. */
+    setSecret: (update: SecretUpdate): Promise<PublicSettings> => ipcRenderer.invoke(IPC.settingsSetSecret, update),
     chooseRecordsDir: (): Promise<string | null> => ipcRenderer.invoke(IPC.chooseRecordsDir)
   },
   recording: {
@@ -70,6 +76,18 @@ const api = {
     run: (id: string, opts: { diarize?: boolean; numSpeakers?: number }): Promise<void> =>
       ipcRenderer.invoke(IPC.transcribeRun, id, opts),
     runNotes: (id: string): Promise<void> => ipcRenderer.invoke(IPC.notesRun, id),
+    /** Makes the title of a meeting again with the LLM (also over a title typed by the user). */
+    runTitle: (id: string): Promise<TitleResult> => ipcRenderer.invoke(IPC.titleRun, id),
+    /** Titles for every meeting still named by its date (asks first, in a dialog of the main process);
+     *  null when the user said no or it could not start. How it goes: backfillState. */
+    backfillTitles: (): Promise<TitleBackfillResult | null> => ipcRenderer.invoke(IPC.titleBackfill),
+    cancelBackfill: (): Promise<void> => ipcRenderer.invoke(IPC.titleBackfillCancel),
+    backfillState: (): Promise<TitleBackfillState> => ipcRenderer.invoke(IPC.titleBackfillState),
+    onBackfillState: (cb: (s: TitleBackfillState) => void): (() => void) => {
+      const listener = (_e: unknown, s: TitleBackfillState): void => cb(s)
+      ipcRenderer.on(IPC.titleBackfillStateEvent, listener)
+      return () => ipcRenderer.removeListener(IPC.titleBackfillStateEvent, listener)
+    },
     onProgress: (cb: (p: JobProgress) => void): (() => void) => {
       const listener = (_e: unknown, p: JobProgress): void => cb(p)
       ipcRenderer.on(IPC.jobProgressEvent, listener)
@@ -84,8 +102,7 @@ const api = {
     openExternal: (url: string): Promise<void> => ipcRenderer.invoke(IPC.openExternal, url)
   },
   llm: {
-    getModels: (apiKey: string): Promise<{ models?: LlmModelInfo[]; error?: string }> =>
-      ipcRenderer.invoke(IPC.llmGetModels, apiKey)
+    getModels: (): Promise<{ models?: LlmModelInfo[]; error?: string }> => ipcRenderer.invoke(IPC.llmGetModels)
   },
   // Live audio levels during recording / mic test (main -> renderer).
   onLevel: (cb: (level: LevelUpdate) => void): (() => void) => {

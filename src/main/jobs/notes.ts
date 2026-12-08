@@ -1,23 +1,28 @@
 import { join } from 'node:path'
 import { writeFile } from 'node:fs/promises'
 import { IPC } from '@shared/ipc'
-import type { JobKind, NotesProvider, TranscriptFile } from '@shared/types'
-import { getMeeting, writeMeeting, meetingFolder, readArtifact } from '../meetings'
+import type { JobKind, TranscriptFile } from '@shared/types'
+import {
+  getMeeting,
+  updateMeeting,
+  meetingErrorText,
+  meetingFolder,
+  readArtifact,
+  unreadableError
+} from '../meetings'
 import { getSettings } from '../settings'
 import { normalizePartial, segmentsToText } from '../transcript'
 import { formatDateTime } from '@shared/datetime'
-import { currentApiKey, currentModel } from '@shared/notes'
+import { CHAT_ENDPOINTS } from '../providers/chat'
+import { currentApiKey, currentModel, fillNotesPrompt } from '@shared/notes'
 import { broadcast } from '../broadcast'
-import { mt } from '../i18n'
+import { mainLocale, mt } from '../i18n'
 import { log } from '../logger'
 import { describeRequestError, httpErrorText, logSafeBody, requestErrorText } from '../providers/llm-errors'
 import { readSseLine } from '../providers/reply'
+import { markBusy, waitForJobRecovery } from './busy'
+import { maybeAutoTitle } from './title'
 
-const PROVIDER_ENDPOINTS: Record<NotesProvider, string> = {
-  deepseek: 'https://api.deepseek.com/chat/completions',
-  openrouter: 'https://openrouter.ai/api/v1/chat/completions',
-  mistral: 'https://api.mistral.ai/v1/chat/completions'
-}
 
 const inFlight = new Set<string>()
 
@@ -31,13 +36,22 @@ function progress(
   broadcast(IPC.jobProgressEvent, { meetingId, kind, status, message, percent })
 }
 
-export async function runNotes(meetingId: string): Promise<void> {
+/** Makes the notes of a meeting. `autoTitle`: started by the user (the steps after a recording make
+ *  the title themselves at their end): once the notes are done, an automatic title is made from them
+ *  if that is on and the meeting has no title yet. */
+export async function runNotes(meetingId: string, opts: { autoTitle?: boolean } = {}): Promise<void> {
   if (inFlight.has(meetingId)) return
   inFlight.add(meetingId)
-  const folder = meetingFolder(meetingId)
+  const release = markBusy(meetingId)
+  let done = false
   try {
+    // Statuses left over from a run that was cut short are fixed first (busy.ts, recover.ts).
+    await waitForJobRecovery()
+    const folder = meetingFolder(meetingId)
     const meeting = await getMeeting(meetingId)
     if (!meeting) throw new Error('meeting not found')
+    // A meeting.json that cannot be read: nothing to make notes from, and nothing may be written.
+    if (meeting.readError !== undefined) throw unreadableError(meeting)
 
     const settings = getSettings()
     const apiKey = currentApiKey(settings)
@@ -57,8 +71,9 @@ export async function runNotes(meetingId: string): Promise<void> {
           : null
     if (!rel) throw new Error(mt('tip.needTranscript'))
 
-    meeting.artifacts.notes = { ...meeting.artifacts.notes, status: 'running', error: null }
-    await writeMeeting(meeting)
+    await updateMeeting(meetingId, (m) => {
+      m.artifacts.notes = { ...m.artifacts.notes, status: 'running', error: null }
+    })
     broadcast(IPC.meetingsChangedEvent)
     progress(meetingId, 'running', mt('notes.generating'))
 
@@ -71,13 +86,14 @@ export async function runNotes(meetingId: string): Promise<void> {
     const fromPartial = normalizePartial(file.partial) !== undefined
     const transcriptText = segmentsToText(file.segments, meeting.speakers)
 
-    const prompt = settings.notesPrompt
-      .replaceAll('{{transcript}}', transcriptText)
-      .replaceAll('{{date}}', formatDateTime(meeting.createdAt))
-      .replaceAll('{{title}}', meeting.title)
-      .replaceAll('{{participants}}', Object.values(meeting.speakers).join(', '))
+    const prompt = fillNotesPrompt(settings.notesPrompt, {
+      transcript: transcriptText,
+      date: formatDateTime(meeting.createdAt, mainLocale()),
+      title: meeting.title,
+      participants: Object.values(meeting.speakers).join(', ')
+    })
 
-    const endpoint = PROVIDER_ENDPOINTS[settings.notesProvider]
+    const endpoint = CHAT_ENDPOINTS[settings.notesProvider]
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -150,9 +166,8 @@ export async function runNotes(meetingId: string): Promise<void> {
 
     await writeFile(join(folder, 'notes.md'), content, 'utf8')
 
-    const updated = await getMeeting(meetingId)
-    if (updated) {
-      updated.artifacts.notes = {
+    await updateMeeting(meetingId, (m) => {
+      m.artifacts.notes = {
         status: 'done',
         path: 'notes.md',
         model: currentModel(settings),
@@ -160,12 +175,12 @@ export async function runNotes(meetingId: string): Promise<void> {
         error: null,
         ...(fromPartial ? { partial: true } : {})
       }
-      await writeMeeting(updated)
-    }
+    })
     broadcast(IPC.meetingsChangedEvent)
     progress(meetingId, 'done', mt('job.done'), 1)
+    done = true
   } catch (e) {
-    let message = e instanceof Error ? e.message : String(e)
+    let message = meetingErrorText(e)
     const provider = getSettings().notesProvider
     const failed = requestErrorText(provider, e) // no reply: timeout or network
     if (failed) {
@@ -175,14 +190,18 @@ export async function runNotes(meetingId: string): Promise<void> {
     } else if (e instanceof Error && /abort|timeout/i.test(e.message)) {
       message = mt('llm.errTimeout')
     }
-    const m = await getMeeting(meetingId)
-    if (m) {
-      m.artifacts.notes = { ...m.artifacts.notes, status: 'error', error: message }
-      await writeMeeting(m)
-      broadcast(IPC.meetingsChangedEvent)
+    try {
+      const m = await updateMeeting(meetingId, (m) => {
+        m.artifacts.notes = { ...m.artifacts.notes, status: 'error', error: message }
+      })
+      if (m) broadcast(IPC.meetingsChangedEvent)
+    } catch (err) {
+      log('error', `notes: could not record the failure for ${meetingId}:`, err instanceof Error ? err.message : String(err))
     }
     progress(meetingId, 'error', message)
   } finally {
     inFlight.delete(meetingId)
+    release()
   }
+  if (done && opts.autoTitle) await maybeAutoTitle(meetingId)
 }

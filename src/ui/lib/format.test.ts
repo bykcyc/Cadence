@@ -1,5 +1,15 @@
 import { describe, it, expect } from 'vitest'
-import { formatDuration, formatTimeRanges } from './format'
+import { formatDuration, formatTime, formatTimeRanges } from './format'
+
+describe('formatTime', () => {
+  it('gives the local time of day as the UI language writes it', () => {
+    expect(formatTime('2026-12-07T14:05:00', 'ru')).toBe('14:05')
+    expect(formatTime('2026-12-07T09:30:00', 'de')).toBe('09:30')
+  })
+  it('gives nothing for a date that cannot be read', () => {
+    expect(formatTime('not a date', 'ru')).toBe('')
+  })
+})
 
 describe('formatDuration', () => {
   it('formats m:ss and h:mm:ss', () => {

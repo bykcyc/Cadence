@@ -15,7 +15,8 @@ import {
 } from './llm-errors'
 import { contentText } from './reply'
 
-const ENDPOINTS: Record<NotesProvider, string> = {
+/** The chat completions address of each LLM provider (notes, titles, dictation polish). */
+export const CHAT_ENDPOINTS: Record<NotesProvider, string> = {
   deepseek: 'https://api.deepseek.com/chat/completions',
   openrouter: 'https://openrouter.ai/api/v1/chat/completions',
   mistral: 'https://api.mistral.ai/v1/chat/completions'
@@ -59,7 +60,7 @@ export async function chatComplete(
     : [{ role: 'user', content: prompt }]
   let res: Response
   try {
-    res = await fetch(ENDPOINTS[s.notesProvider], {
+    res = await fetch(CHAT_ENDPOINTS[s.notesProvider], {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

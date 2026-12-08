@@ -1,7 +1,7 @@
 import { app } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { rm, statfs } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { rename, rm, statfs } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { createServer } from 'node:net'
 import { request as httpRequest } from 'node:http'
@@ -13,6 +13,8 @@ import { getSettings } from './settings'
 import { log } from './logger'
 import { mt } from './i18n'
 import { OutputTail, joinTail } from './tail'
+import { constraintsDigest, judgeVenv, readStamp, writeStamp, type EnvSet, type EnvStamp, type VenvCheck } from './venv-stamp'
+import { IdleStop } from './idle-stop'
 
 const PYTORCH_INDEX = 'https://download.pytorch.org/whl/cu124'
 
@@ -62,6 +64,51 @@ type OnnxDevice = 'cpu' | 'gpu'
 const onnxSlot: WorkerSlot = newSlot('onnx')
 let onnxDevice: OnnxDevice | null = null // device of the current (starting or running) onnx worker
 
+/** The diarization worker is stopped after this long without a request: pyannote on torch keeps its
+ *  video memory while idle, and a job that needs it again loads it in well under a minute. */
+const DIARIZATION_IDLE_MS = 5 * 60_000
+
+/** How long the speech recognition worker may stay idle before it is stopped; null keeps it running
+ *  (a dictation then starts at once). */
+function asrIdleMs(): number | null {
+  const min = getSettings().asrIdleUnloadMin
+  return typeof min === 'number' && min > 0 ? min * 60_000 : null
+}
+
+/** The idle time of the speech worker changed in the settings: count it from now. */
+export function asrIdleChanged(): void {
+  if (onnxSlot.proc) onnxIdle.arm()
+  else onnxIdle.cancel()
+}
+
+/** Stops a worker that had no request for its idle time (see IdleStop). */
+function stopIdleSlot(slot: WorkerSlot, idleMs: number | null): void {
+  if (!slot.proc) return
+  log('info', `${slot.name} worker stopped after ${Math.round((idleMs ?? 0) / 60_000)} min without a request, its memory is free again`)
+  stopSlot(slot)
+}
+
+const nemoIdle = new IdleStop(
+  () => stopIdleSlot(nemoSlot, DIARIZATION_IDLE_MS),
+  () => DIARIZATION_IDLE_MS
+)
+const onnxIdle = new IdleStop(() => stopIdleSlot(onnxSlot, asrIdleMs()), asrIdleMs)
+
+function idleOf(slot: WorkerSlot): IdleStop {
+  return slot === onnxSlot ? onnxIdle : nemoIdle
+}
+
+/** Speaker detection holds the GPU (holdAsrGpu): the speech worker starts only for a request. */
+let asrHeld = false
+
+/** A start of the speech worker refused while speaker detection holds the GPU. */
+class AsrPaused extends Error {
+  constructor() {
+    super('the speech worker is paused while speakers are detected')
+    this.name = 'AsrPaused'
+  }
+}
+
 /** Thrown inside a start that a stop overtook — the caller transparently joins the fresh start. */
 class Superseded extends Error {}
 
@@ -89,36 +136,37 @@ function onnxWorkerScript(): string {
   return join(mlSrcDir(), 'onnx_worker.py')
 }
 
-function denoiseScript(): string {
-  return join(mlSrcDir(), 'denoise.py')
-}
 
 function requirementsFile(): string {
   return join(mlSrcDir(), 'requirements.txt')
+}
+
+/** The constraints file that pins every package of an environment (shipped in resources/ml). */
+function constraintsFile(set: EnvSet): string {
+  return join(mlSrcDir(), `constraints-${set}.txt`)
+}
+
+/** The stamp an environment built from the current constraints file carries (see venv-stamp.ts). */
+function expectedStamp(set: EnvSet): EnvStamp {
+  return { set, digest: constraintsDigest(readFileSync(constraintsFile(set), 'utf8')), app: app.getVersion() }
 }
 
 /** venv python, in priority order:
  *  1) explicit override from settings
  *  2) in-tree dev venv (npm run dev)
  *  3) the conventional project venv under Documents (reuses a prepared env)
- *  4) the writable user-data venv (created by setup) */
+ *  4) the writable user-data venv (created by setup)
+ *  2 and 3 are for development only: in an installed app a folder that happens to be there (the
+ *  developer's own checkout, on the developer's PC) must not replace the environment unnoticed. */
 function venvPythonCandidates(): string[] {
   const override = getSettings().mlPythonPath
-  const documentsVenv = join(
-    app.getPath('documents'),
-    'AiProgramming',
-    'Transcriber',
-    'ml',
-    '.venv',
-    'Scripts',
-    'python.exe'
-  )
-  return [
-    ...(override ? [override] : []),
-    join(mlSrcDir(), '.venv', 'Scripts', 'python.exe'),
-    documentsVenv,
-    join(app.getPath('userData'), 'ml-venv', 'Scripts', 'python.exe')
-  ]
+  const dev = app.isPackaged
+    ? []
+    : [
+        join(mlSrcDir(), '.venv', 'Scripts', 'python.exe'),
+        join(app.getPath('documents'), 'AiProgramming', 'Transcriber', 'ml', '.venv', 'Scripts', 'python.exe')
+      ]
+  return [...(override ? [override] : []), ...dev, join(app.getPath('userData'), 'ml-venv', 'Scripts', 'python.exe')]
 }
 
 export function findVenvPython(): string | null {
@@ -145,17 +193,17 @@ function getFreePort(): Promise<number> {
 /** Output lines kept by run(); the error message carries the last few of them. */
 const RUN_TAIL_LINES = 15
 
-/** Short name of a command for messages: "uv venv", "uv.exe pip", "python.exe denoise.py". */
+/** Short name of a command for messages: "uv venv", "uv.exe pip". */
 function commandLabel(cmd: string, args: string[]): string {
   const first = args[0]
   const sub = first && !first.startsWith('-') ? ` ${/[\\/]/.test(first) ? basename(first) : first}` : ''
   return `${basename(cmd)}${sub}`
 }
 
-/** Run a command (env setup: uv, the uv installer; the denoise step), passing each output line to
+/** Run a command (env setup: uv, the uv installer), passing each output line to
  *  `onLine`. A non-zero exit or a spawn error rejects with an Error that names the exit code and
  *  ends with the last output lines (capped, so it stays readable where the UI shows it); the fuller
- *  tail is written to main.log once, as a warning: some callers recover (the denoise fallback, the
+ *  tail is written to main.log once, as a warning: some callers recover (the
  *  TTS venv upgrade), and those that can't log the failure as an error themselves. */
 function run(cmd: string, args: string[], onLine: (line: string) => void): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -211,11 +259,24 @@ function canRun(cmd: string): Promise<boolean> {
   })
 }
 
+let uvPromise: Promise<string> | null = null
+
 /** Returns a usable `uv` command, installing it via the official standalone installer
  *  (no admin needed) if it isn't already on PATH. Lets the app set up the ML env on a
- *  fresh machine that doesn't have uv. */
-async function ensureUv(silent = false): Promise<string> {
-  if (uvCmd) return uvCmd
+ *  fresh machine that doesn't have uv. One search or install at a time: the read-aloud prewarm at
+ *  launch and a first transcription must not both run the installer. */
+function ensureUv(silent = false): Promise<string> {
+  if (uvCmd) return Promise.resolve(uvCmd)
+  if (!uvPromise) {
+    uvPromise = findOrInstallUv(silent)
+    uvPromise.catch(() => {
+      uvPromise = null // a later call tries again (a network error)
+    })
+  }
+  return uvPromise
+}
+
+async function findOrInstallUv(silent: boolean): Promise<string> {
   if (await canRun('uv')) return (uvCmd = 'uv')
   const local = join(app.getPath('home'), '.local', 'bin', 'uv.exe')
   if (existsSync(local)) return (uvCmd = local)
@@ -253,6 +314,80 @@ function canImport(py: string, moduleName: string): Promise<boolean> {
       resolve(false)
     }
   })
+}
+
+/** Runs `code` in the interpreter: exit 0 is 'ok', exit 3 'broken' (the code found what it needs
+ *  missing), anything else 'unknown' (Python did not start, an antivirus held a file, a timeout).
+ *  'unknown' is tried once more after a moment, since it never leads to a rebuild (judgeVenv). */
+async function checkPython(py: string, code: string): Promise<VenvCheck> {
+  const once = (): Promise<VenvCheck> =>
+    new Promise((resolve) => {
+      try {
+        const c = spawn(py, ['-c', code], { windowsHide: true })
+        const timer = setTimeout(() => {
+          c.kill()
+          resolve('unknown')
+        }, 60_000)
+        c.on('error', () => {
+          clearTimeout(timer)
+          resolve('unknown')
+        })
+        c.on('close', (exit) => {
+          clearTimeout(timer)
+          resolve(exit === 0 ? 'ok' : exit === 3 ? 'broken' : 'unknown')
+        })
+      } catch {
+        resolve('unknown')
+      }
+    })
+  const first = await once()
+  if (first !== 'unknown') return first
+  await new Promise((r) => setTimeout(r, 1500))
+  return once()
+}
+
+/** The speech recognition environment imports onnx_asr (exit 3 when it cannot: a module is gone). */
+const ONNX_CHECK = ['import sys', 'try:', '    import onnx_asr', 'except ImportError:', '    sys.exit(3)'].join('\n')
+
+/** The diarization environment has torch, pyannote.audio 3.x and a huggingface_hub below 1.0
+ *  (pyannote 3 passes `use_auth_token`, which 1.0 removed). Read from the package metadata:
+ *  importing torch would take seconds. */
+const DIARIZATION_CHECK = [
+  'import sys, importlib.metadata as m',
+  'def v(d):',
+  '    try:',
+  '        return m.version(d)',
+  '    except m.PackageNotFoundError:',
+  '        return None',
+  "t, p, h = v('torch'), v('pyannote.audio'), v('huggingface_hub')",
+  "ok = t and p and p.startswith('3.') and h and int(h.split('.')[0]) < 1",
+  'sys.exit(0 if ok else 3)'
+].join('\n')
+
+/** Environments whose build failed in this run: not built again until the app restarts (a fault
+ *  outside the environment, such as a missing system library, would rebuild it at every request). */
+const buildFailed = new Map<EnvSet, string>()
+
+/** Runs a build of environment `set`, at most one failed build per run (buildFailed). */
+async function buildOnce<T>(set: EnvSet, build: () => Promise<T>): Promise<T> {
+  const failed = buildFailed.get(set)
+  if (failed) throw new Error(failed)
+  try {
+    return await build()
+  } catch (e) {
+    buildFailed.set(set, e instanceof Error ? e.message : String(e))
+    throw e
+  }
+}
+
+/** An environment made by an older version (no stamp) that is broken is moved aside, as
+ *  <name>.old-<time>, instead of being cleared: it was the user's working install, so nothing of it
+ *  is deleted. */
+async function setAsideLegacy(venv: string): Promise<void> {
+  if (!existsSync(join(venv, 'Scripts', 'python.exe')) || readStamp(venv)) return
+  const aside = `${venv}.old-${Date.now()}`
+  await rename(venv, aside)
+  log('warn', `ml: ${basename(venv)} from an older version is broken, moved aside as ${basename(aside)}`)
 }
 
 /** Installed version of a Python distribution in that interpreter, or null if it is missing or the
@@ -345,40 +480,6 @@ export function ensureTtsPython(): Promise<string> {
   return ttsPyPromise
 }
 
-function denoiseVenvDir(): string {
-  return join(app.getPath('userData'), 'denoise-venv')
-}
-
-let denoisePyPromise: Promise<string> | null = null
-
-/** A Python interpreter with `dpdfnet` (DPDFNet speech enhancement — ONNX on CPU, no torch). A
- *  tiny dedicated venv, created on first use; the in-flight promise guards against a concurrent
- *  create/install race. The model itself is fetched from Hugging Face on the first enhance. */
-export function ensureDenoisePython(): Promise<string> {
-  if (denoisePyPromise) return denoisePyPromise
-  denoisePyPromise = (async () => {
-    const venv = denoiseVenvDir()
-    const py = join(venv, 'Scripts', 'python.exe')
-    if (existsSync(py) && (await canImport(py, 'dpdfnet'))) return py
-    const uv = await ensureUv(true) // silent: don't touch the heavy ML banner
-    await run(uv, ['venv', '--python', '3.12', venv], () => {})
-    await run(uv, ['pip', 'install', '--python', py, 'dpdfnet', 'soundfile'], () => {})
-    return py
-  })()
-  denoisePyPromise.catch(() => {
-    denoisePyPromise = null
-  })
-  return denoisePyPromise
-}
-
-/** Speech enhancement (DPDFNet, ONNX/CPU) as a one-shot file→file step run before ASR. Input is a
- *  16 kHz mono WAV; writes the cleaned 16 kHz mono WAV to `outputWav`. Throws if it fails (callers
- *  fall back to the raw audio so recognition still runs). */
-export async function denoiseAudio(inputWav: string, outputWav: string): Promise<void> {
-  const py = await ensureDenoisePython()
-  await run(py, [denoiseScript(), inputWav, outputWav], () => {})
-}
-
 function onnxVenvDir(device: OnnxDevice): string {
   // Two separate venvs so the CPU default stays tiny: 'onnx-venv' (CPU onnxruntime, ~1 GB) and
   // 'onnx-gpu-venv' (onnxruntime-gpu + the nvidia CUDA/cuDNN wheels, ~1.8 GB).
@@ -400,35 +501,81 @@ const ONNX_GPU_CUDA_PKGS = [
 
 const onnxPyPromise: Partial<Record<OnnxDevice, Promise<string>>> = {}
 
+function onnxSet(device: OnnxDevice): EnvSet {
+  return device === 'gpu' ? 'onnx-gpu' : 'onnx-cpu'
+}
+
+/** What to do with the speech recognition environment of a device (see judgeVenv). One without a
+ *  stamp (made by an older version) that imports onnx_asr is kept as it is. */
+function judgeOnnxVenv(device: OnnxDevice): Promise<'ready' | 'legacy' | 'rebuild'> {
+  const venv = onnxVenvDir(device)
+  const py = join(venv, 'Scripts', 'python.exe')
+  return judgeVenv({
+    hasPython: existsSync(py),
+    stamp: readStamp(venv),
+    expected: expectedStamp(onnxSet(device)),
+    works: () => checkPython(py, ONNX_CHECK)
+  })
+}
+
+/** A fresh, empty venv in `dir`. --clear replaces what is there (a venv cut short, one for other
+ *  versions); a folder uv does not take as a venv is ours alone, so it is removed and made again. */
+async function freshVenv(uv: string, dir: string, onLine: (line: string) => void): Promise<void> {
+  try {
+    await run(uv, ['venv', '--clear', '--python', '3.12', dir], onLine)
+  } catch (e) {
+    log('warn', `ml: uv venv --clear failed for ${basename(dir)}, removing it and retrying:`, e instanceof Error ? e.message : String(e))
+    await rm(dir, { recursive: true, force: true })
+    await run(uv, ['venv', '--python', '3.12', dir], onLine)
+  }
+}
+
 /** A Python interpreter with `onnx-asr` (+ fastapi/uvicorn) for the ONNX ASR worker. For 'gpu' it
- *  also installs onnxruntime-gpu + the nvidia CUDA wheels. Creates a dedicated venv per device on
- *  first use. Promise is cached per device (reset on failure) so concurrent calls share one build. */
+ *  also installs onnxruntime-gpu + the nvidia CUDA wheels. Every version comes from the device's
+ *  constraints file; an environment that is missing, cut short or built for another file is rebuilt,
+ *  and one made by an older version that works is kept (judgeOnnxVenv). Promise is cached per device
+ *  (reset on failure) so concurrent calls share one build. */
 function ensureOnnxPython(device: OnnxDevice): Promise<string> {
   const cached = onnxPyPromise[device]
   if (cached) return cached
   const p = (async () => {
     const venv = onnxVenvDir(device)
     const py = join(venv, 'Scripts', 'python.exe')
-    if (existsSync(py) && (await canImport(py, 'onnx_asr'))) return py
-    const uv = await ensureUv()
-    setState({ status: 'setup', message: mt('ml.creatingEnv'), progress: 0.1 })
-    await run(uv, ['venv', '--python', '3.12', venv], () => {})
-    setState({ message: mt('ml.installDeps'), progress: 0.4 })
-    const pkgs =
-      device === 'gpu'
-        ? ['onnx-asr[gpu,hub]', ...ONNX_GPU_CUDA_PKGS, 'fastapi', 'uvicorn']
-        : ['onnx-asr[cpu,hub]', 'fastapi', 'uvicorn']
-    await run(uv, ['pip', 'install', '--python', py, ...pkgs], (l) =>
-      setState({ message: l.slice(0, 120) })
-    )
-    setState({ message: mt('ml.envReady'), progress: 0.95 })
-    return py
+    const verdict = await judgeOnnxVenv(device)
+    if (verdict !== 'rebuild') return py
+    const set = onnxSet(device)
+    return buildOnce(set, () => buildOnnxVenv(device, venv, py))
   })()
   onnxPyPromise[device] = p
   p.catch(() => {
     delete onnxPyPromise[device]
   })
   return p
+}
+
+async function buildOnnxVenv(device: OnnxDevice, venv: string, py: string): Promise<string> {
+  {
+    const set = onnxSet(device)
+    const expected = expectedStamp(set)
+    await setAsideLegacy(venv)
+    log('info', `ml: building the ${set} environment (${existsSync(py) ? 'cut short or for other versions' : 'none yet'})`)
+    const uv = await ensureUv()
+    setState({ status: 'setup', message: mt('ml.creatingEnv'), progress: 0.1 })
+    await freshVenv(uv, venv, () => {})
+    setState({ message: mt('ml.installDeps'), progress: 0.4 })
+    const pkgs =
+      device === 'gpu'
+        ? ['onnx-asr[gpu,hub]', ...ONNX_GPU_CUDA_PKGS, 'fastapi', 'uvicorn']
+        : ['onnx-asr[cpu,hub]', 'fastapi', 'uvicorn']
+    await run(uv, ['pip', 'install', '--python', py, '-c', constraintsFile(set), ...pkgs], (l) =>
+      setState({ message: l.slice(0, 120) })
+    )
+    if ((await checkPython(py, ONNX_CHECK)) !== 'ok') throw new Error(`the ${set} environment was installed but cannot import onnx_asr`)
+    writeStamp(venv, expected)
+    log('info', `ml: ${set} environment ready (constraints ${expected.digest})`)
+    setState({ message: mt('ml.envReady'), progress: 0.95 })
+    return py
+  }
 }
 
 /** Abort setup early with a clear message if the disk is too small for the ~8 GB ML stack. */
@@ -443,29 +590,67 @@ async function assertEnoughDisk(): Promise<void> {
   if (freeGb < 6) throw new Error(mt('ml.lowDisk'))
 }
 
+/** The diarization environment the app builds (ml-venv in userData). */
+function userVenvPython(): string {
+  return join(userVenvDir(), 'Scripts', 'python.exe')
+}
+
+/** The Python of the diarization environment in userData, built (or rebuilt) when it is missing,
+ *  cut short or for other versions. One made by an older version that works is kept. */
+async function ensureDiarizationPython(): Promise<string> {
+  const venv = userVenvDir()
+  const py = userVenvPython()
+  const verdict = await judgeVenv({
+    hasPython: existsSync(py),
+    stamp: readStamp(venv),
+    expected: expectedStamp('diarization'),
+    works: () => checkPython(py, DIARIZATION_CHECK)
+  })
+  if (verdict !== 'rebuild') return py
+  return buildOnce('diarization', async () => {
+    await setAsideLegacy(venv)
+    return runSetup()
+  })
+}
+
 async function runSetup(): Promise<string> {
   await assertEnoughDisk()
+  const expected = expectedStamp('diarization')
+  log('info', 'ml: building the diarization environment')
   const uv = await ensureUv()
   setState({ status: 'setup', message: mt('ml.creatingEnv'), progress: 0.05 })
   const venv = userVenvDir()
-  const python = join(venv, 'Scripts', 'python.exe')
+  const python = userVenvPython()
+  // torch comes from the PyTorch index (the CUDA 12.4 build), the rest from PyPI; the constraints
+  // file pins every version of both.
+  const indexes = [
+    '-c',
+    constraintsFile('diarization'),
+    '--index-url',
+    PYTORCH_INDEX,
+    '--extra-index-url',
+    'https://pypi.org/simple',
+    '--index-strategy',
+    'unsafe-best-match'
+  ]
 
   // 1) venv
-  await run(uv, ['venv', '--python', '3.12', venv], (l) => setState({ message: l }))
+  await freshVenv(uv, venv, (l) => setState({ message: l }))
 
   // 2) torch (CUDA)
   setState({ message: mt('ml.installTorch'), progress: 0.2 })
-  await run(
-    uv,
-    ['pip', 'install', '--python', python, 'torch==2.6.0', 'torchaudio==2.6.0', '--index-url', PYTORCH_INDEX],
-    (l) => setState({ message: l.slice(0, 120) })
-  )
-
-  // 3) the rest (NeMo, pyannote, fastapi, numpy<2, …)
-  setState({ message: mt('ml.installDeps'), progress: 0.6 })
-  await run(uv, ['pip', 'install', '--python', python, '-r', requirementsFile()], (l) =>
+  await run(uv, ['pip', 'install', '--python', python, 'torch==2.6.0', 'torchaudio==2.6.0', ...indexes], (l) =>
     setState({ message: l.slice(0, 120) })
   )
+
+  // 3) the rest (pyannote, fastapi, numpy<2, …)
+  setState({ message: mt('ml.installDeps'), progress: 0.6 })
+  await run(uv, ['pip', 'install', '--python', python, '-r', requirementsFile(), ...indexes], (l) =>
+    setState({ message: l.slice(0, 120) })
+  )
+  if ((await checkPython(python, DIARIZATION_CHECK)) !== 'ok') throw new Error('the diarization environment was installed but misses torch or pyannote.audio 3')
+  writeStamp(venv, expected)
+  log('info', `ml: diarization environment ready (constraints ${expected.digest})`)
 
   setState({ message: mt('ml.envReady'), progress: 0.95 })
   return python
@@ -541,6 +726,7 @@ function stopSlot(slot: WorkerSlot, intentional = true): void {
   slot.baseUrl = null
   slot.ready = null
   clearSlotDevice(slot)
+  idleOf(slot).cancel()
   if (slot === onnxSlot) onnxDevice = null
   if (p && p.exitCode === null) {
     if (intentional) intentionalKills.add(p)
@@ -646,6 +832,7 @@ async function spawnInSlot(
     slot.baseUrl = null
     slot.ready = null
     clearSlotDevice(slot)
+    idleOf(slot).cancel() // a stop pending for the process that died must not hit the next one
     if (slot === onnxSlot) onnxDevice = null
     if (state.status === 'ready') setState({ status: 'idle', message: mt('ml.engineStopped') })
   })
@@ -708,7 +895,11 @@ function ensureSlot(
   const self: { p: Promise<string> | null } = { p: null }
   const p: Promise<string> = (async () => {
     try {
-      return await start(gen)
+      const url = await start(gen)
+      // Started without a request (a prewarm): the idle countdown runs from now. Under a request it
+      // starts when the request ends.
+      idleOf(slot).arm()
+      return url
     } catch (e) {
       // A stop overtook this start (crash recovery / device switch) — join the fresh start.
       if (e instanceof Superseded || gen !== slot.gen) return rejoin()
@@ -729,8 +920,10 @@ export function ensureReady(): Promise<string> {
   return ensureSlot(
     nemoSlot,
     async (gen) => {
+      // An environment set up by hand (the override, a dev venv) is used as it is; the app's own
+      // is checked against its constraints file first.
       let python = findVenvPython()
-      if (!python) python = await runSetup()
+      if (!python || python === userVenvPython()) python = await ensureDiarizationPython()
       if (gen !== nemoSlot.gen) throw new Superseded()
       return spawnInSlot(nemoSlot, gen, python, [workerScript(), '--warmup'], {
         ...process.env,
@@ -748,6 +941,9 @@ export function ensureOnnxReady(): Promise<string> {
   const device: OnnxDevice = getSettings().asrDevice === 'gpu' ? 'gpu' : 'cpu'
   if (onnxSlot.ready && onnxDevice && onnxDevice !== device) stopSlot(onnxSlot)
   if (onnxSlot.ready) return onnxSlot.ready
+  // Video memory is lent to speaker detection: only a request starts the worker now (postStream
+  // counts it before it gets here), not a prewarm or a start that a stop overtook.
+  if (asrHeld && !onnxIdle.busy) return Promise.reject(new AsrPaused())
   onnxDevice = device
   return ensureSlot(
     onnxSlot,
@@ -774,16 +970,27 @@ export function isAsrModelLoaded(): boolean {
 }
 
 /** Start the speech recognition worker ahead of use (the dictation prewarm at launch), for the
- *  device in settings. Only when its Python environment is installed and imports onnx_asr: a
- *  missing or broken one (an interrupted install, a quarantined file) is left to the first real use,
- *  or ensureOnnxPython would reinstall it, a multi-GB download, at every launch. Resolves false when
- *  it was skipped. */
+ *  device in settings. Only when its Python environment can be used as it is (judgeOnnxVenv): a
+ *  missing, broken or outdated one is left to the first real use, or the prewarm would rebuild it,
+ *  a multi-GB download, unasked at launch. Resolves false when it was skipped. */
 export async function prewarmOnnx(): Promise<boolean> {
   const device: OnnxDevice = getSettings().asrDevice === 'gpu' ? 'gpu' : 'cpu'
-  const py = join(onnxVenvDir(device), 'Scripts', 'python.exe')
-  if (!existsSync(py) || !(await canImport(py, 'onnx_asr'))) return false
-  await ensureOnnxReady()
+  if (asrHeld || (await judgeOnnxVenv(device)) === 'rebuild') return false
+  try {
+    await ensureOnnxReady()
+  } catch (e) {
+    if (e instanceof AsrPaused) return false
+    throw e
+  }
   return true
+}
+
+/** Start the speech recognition worker for a dictation that begins (the recognition request comes
+ *  when the key is released): the idle countdown starts again, so the worker is not stopped for
+ *  idleness while the user speaks. */
+export function warmAsr(): Promise<string> {
+  onnxIdle.arm()
+  return ensureOnnxReady()
 }
 
 /** A dropped connection (vs. an HTTP error or a timeout) — i.e. the worker process died. */
@@ -801,9 +1008,10 @@ function isWorkerDown(e: unknown): boolean {
 interface WorkerEngine {
   slot: WorkerSlot
   ensure: () => Promise<string>
+  idle: IdleStop
 }
-const nemoEngine: WorkerEngine = { slot: nemoSlot, ensure: ensureReady }
-const onnxEngine: WorkerEngine = { slot: onnxSlot, ensure: ensureOnnxReady }
+const nemoEngine: WorkerEngine = { slot: nemoSlot, ensure: ensureReady, idle: nemoIdle }
+const onnxEngine: WorkerEngine = { slot: onnxSlot, ensure: ensureOnnxReady, idle: onnxIdle }
 
 /** The worker went silent: no stream data for the whole idle window. */
 function idleTimeoutError(path: string, idleMs: number): Error {
@@ -837,6 +1045,23 @@ async function postStream<T>(
   onProgress?: (value: number) => void,
   idleMs = 10 * 60_000,
   canRetry = true
+): Promise<T> {
+  // Counted as a request from before the worker starts until the end: an idle stop never hits it.
+  engine.idle.begin()
+  try {
+    return await postStreamOnce<T>(engine, path, body, onProgress, idleMs, canRetry)
+  } finally {
+    engine.idle.end()
+  }
+}
+
+async function postStreamOnce<T>(
+  engine: WorkerEngine,
+  path: string,
+  body: unknown,
+  onProgress: ((value: number) => void) | undefined,
+  idleMs: number,
+  canRetry: boolean
 ): Promise<T> {
   const baseUrl = await engine.ensure()
   // This worker's output, logged with any failure of this request (it may be replaced meanwhile).
@@ -1006,10 +1231,53 @@ export function transcribeAudio(
   return postStream<TranscribeResult>(onnxEngine, '/transcribe', { audio_path: audioPath }, onProgress)
 }
 
-export function diarizeAudio(
+/** Lends the video memory of the speech recognition worker on the GPU (about 3.5 GB) to speaker
+ *  detection: a worker that is running or starting without a request is stopped, and none starts
+ *  without a request until releaseAsrGpu. Null when nothing was held (CPU, or a dictation running). */
+function holdAsrGpu(): { wasRunning: boolean } | null {
+  if (getSettings().asrDevice !== 'gpu' || onnxIdle.busy) return null
+  asrHeld = true
+  const wasRunning = onnxSlot.ready !== null
+  if (wasRunning) {
+    log('info', 'onnx worker stopped during speaker detection, to free video memory')
+    stopSlot(onnxSlot)
+  }
+  return { wasRunning }
+}
+
+function releaseAsrGpu(hold: { wasRunning: boolean } | null): void {
+  if (!hold) return
+  asrHeld = false
+  if (hold.wasRunning) restoreAsr()
+}
+
+/** Starts the speech recognition worker again after diarization, when dictation is on (a dictation
+ *  then starts at once, as before). Otherwise the next request starts it. */
+function restoreAsr(): void {
+  if (shuttingDown || onnxSlot.ready || !getSettings().dictationEnabled) return
+  void prewarmOnnx().catch((e) =>
+    log('warn', 'onnx worker did not start again after speaker detection:', e instanceof Error ? e.message : String(e))
+  )
+}
+
+export async function diarizeAudio(
   audioPath: string,
   hfToken: string,
   opts: { numSpeakers?: number; minSpeakers?: number; maxSpeakers?: number } = {},
+  onProgress?: (value: number) => void
+): Promise<DiarizeResult> {
+  const hold = holdAsrGpu()
+  try {
+    return await diarizeOnce(audioPath, hfToken, opts, onProgress)
+  } finally {
+    releaseAsrGpu(hold)
+  }
+}
+
+function diarizeOnce(
+  audioPath: string,
+  hfToken: string,
+  opts: { numSpeakers?: number; minSpeakers?: number; maxSpeakers?: number },
   onProgress?: (value: number) => void
 ): Promise<DiarizeResult> {
   // Diarization (pyannote) runs on the dedicated torch worker — the ONNX engine has none.

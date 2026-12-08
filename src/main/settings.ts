@@ -1,7 +1,7 @@
 import Store from 'electron-store'
 import { app } from 'electron'
-import { join, dirname, basename } from 'node:path'
-import { watch, readFileSync, type FSWatcher } from 'node:fs'
+import { join, basename } from 'node:path'
+import { copyFileSync, renameSync } from 'node:fs'
 import type { AppSettings } from '@shared/types'
 import { DEFAULT_NOTES_PROMPT } from '@shared/notes'
 import { DEFAULT_POLISH_PROMPT } from '@shared/dictation'
@@ -15,12 +15,76 @@ function defaultRecordsDir(): string {
 }
 
 let store: Store<AppSettings>
-let reloadCb: (() => void) | null = null
-// Exact bytes of settings.json as WE last knew them. Used to tell our own writes (which we should
-// ignore) from a write by another process (which we must reload). See watchSettings().
-let lastSeenRaw: string | null = null
-let watcher: FSWatcher | null = null
-let reloadTimer: ReturnType<typeof setTimeout> | null = null
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+/** Why settings.json did not parse, without the piece of the file that V8 puts in its message: the
+ *  file holds the API keys, and this text goes to main.log. */
+function parseErrorText(e: unknown): string {
+  if (!(e instanceof SyntaxError)) return errText(e)
+  if (/end of JSON input/i.test(e.message)) return 'not valid JSON (it ends too early)'
+  if (/JSON object/.test(e.message)) return e.message
+  const at = /position (\d+)/.exec(e.message)
+  return at ? `not valid JSON (at character ${at[1]})` : 'not valid JSON'
+}
+
+function settingsFile(): string {
+  return join(app.getPath('userData'), 'settings.json')
+}
+
+/** A copy of a settings.json that cannot be read, next to it: settings.json.broken-YYYYMMDD-HHMMSS. */
+function brokenCopyPath(): string {
+  const d = new Date()
+  const p = (n: number): string => String(n).padStart(2, '0')
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+  return `${settingsFile()}.broken-${stamp}`
+}
+
+// The settings last read from a good settings.json (conf reads the file again on every access).
+let lastGood: AppSettings | null = null
+// The text of a broken settings.json already copied aside, so it is copied once.
+let brokenSaved: string | null = null
+
+/**
+ * settings.json as conf reads it (at every access): a byte order mark is dropped (Notepad and
+ * PowerShell 5.1 may add one), and anything but a JSON object is refused. A file another program
+ * leaves broken while the app runs reads as the last good settings, so the app keeps working, and a
+ * copy of that file is kept beside it (the app's next write replaces it). At startup, with nothing
+ * read before, the error goes up to initSettings.
+ */
+function deserialize(text: string): AppSettings {
+  try {
+    const parsed: unknown = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new SyntaxError('settings.json does not hold a JSON object')
+    }
+    lastGood = parsed as AppSettings
+    return lastGood
+  } catch (e) {
+    if (!lastGood) throw e
+    if (brokenSaved !== text) {
+      brokenSaved = text
+      const copy = brokenCopyPath()
+      try {
+        // The file as it is on disk, byte for byte (the text here is already decoded).
+        copyFileSync(settingsFile(), copy)
+        log('warn', `settings: settings.json cannot be read (${parseErrorText(e)}), using the settings read before; the file is kept as ${basename(copy)}`)
+      } catch (e2) {
+        log('warn', `settings: settings.json cannot be read (${parseErrorText(e)}), using the settings read before; no copy kept:`, errText(e2))
+      }
+    }
+    return lastGood
+  }
+}
+
+/** Where a settings.json that could not be read at startup was put, or null. index.ts tells the user. */
+let resetCopy: string | null = null
+
+export function settingsResetCopy(): string | null {
+  return resetCopy
+}
 
 // The Store is reconstructed (not just re-read) on an external change, so keep the defaults in one
 // place. Building it in a function (rather than a module const) keeps app.getPath() lazy and the
@@ -28,6 +92,7 @@ let reloadTimer: ReturnType<typeof setTimeout> | null = null
 function makeStore(): Store<AppSettings> {
   return new Store<AppSettings>({
     name: 'settings',
+    deserialize,
     defaults: {
       recordsDir: defaultRecordsDir(),
       autoStart: true,
@@ -44,7 +109,8 @@ function makeStore(): Store<AppSettings> {
       // ASR device: 'cpu' is the lightweight default (ONNX, no GPU/PyTorch). 'gpu' uses
       // onnxruntime-gpu (~7× faster on long meetings, larger one-time install). Diarization = NeMo.
       asrDevice: 'cpu',
-      denoiseEnabled: false, // DPDFNet speech enhancement before ASR (opt-in)
+      speakersFromTracks: false,
+      asrIdleUnloadMin: 0,
       notesProvider: 'deepseek',
       notesModels: {},
       notesApiKey: null,
@@ -53,6 +119,7 @@ function makeStore(): Store<AppSettings> {
       autoTranscribe: false,
       autoDiarize: false,
       autoNotes: false,
+      autoTitles: false,
       dictationEnabled: true,
       dictateHotkey: {
         keys: [UiohookKey.Ctrl, UiohookKey.Space],
@@ -92,54 +159,21 @@ function makeStore(): Store<AppSettings> {
   })
 }
 
-/** Register a callback fired when the store is reloaded because ANOTHER process changed
- *  settings.json on disk (see watchSettings). Lets live state — e.g. dictation hotkey bindings —
- *  re-sync. The API key/model are always read fresh via getSettings(), so those self-heal too. */
-export function onSettingsReloaded(cb: () => void): void {
-  reloadCb = cb
-}
-
-function readRaw(): string | null {
-  try {
-    return readFileSync(store.path, 'utf8')
-  } catch {
-    return null
-  }
-}
-
-// Watch settings.json for changes made by a DIFFERENT process and reload the in-memory store, so a
-// lingering/old instance can never keep serving stale settings (e.g. an out-of-date API key) after
-// the user changes them elsewhere. We watch the parent directory, not the file: electron-store
-// writes atomically via temp-file + rename, which breaks an fs.watch bound to the original inode.
-function watchSettings(): void {
-  try {
-    const file = basename(store.path)
-    watcher?.close()
-    watcher = watch(dirname(store.path), (_event, filename) => {
-      if (filename && filename !== file) return
-      if (reloadTimer) clearTimeout(reloadTimer)
-      reloadTimer = setTimeout(reloadIfChanged, 150) // coalesce the burst of events one write emits
-    })
-  } catch (e) {
-    log('warn', 'settings: file watch unavailable:', e instanceof Error ? e.message : String(e))
-  }
-}
-
-function reloadIfChanged(): void {
-  const raw = readRaw()
-  if (raw === null || raw === lastSeenRaw) return // our own write, or no real change → ignore
-  store = makeStore() // reconstruct so the in-memory cache is read fresh from disk (like at startup)
-  lastSeenRaw = readRaw()
-  log('info', 'settings: reloaded — settings.json was changed by another process')
-  try {
-    reloadCb?.()
-  } catch (e) {
-    log('warn', 'settings: reload handler failed:', e instanceof Error ? e.message : String(e))
-  }
-}
-
 export function initSettings(): void {
-  store = makeStore()
+  try {
+    store = makeStore()
+  } catch (e) {
+    // A settings.json that cannot be read (cut off, edited by hand) used to stop the app before its
+    // window showed, leaving a process that kept every later start out. It is put aside as a copy,
+    // and the app starts from the defaults; index.ts tells the user. Other errors (a locked file)
+    // go up: the app then shows why it cannot start.
+    if (!(e instanceof SyntaxError)) throw e
+    const copy = brokenCopyPath()
+    renameSync(settingsFile(), copy)
+    resetCopy = copy
+    log('error', `settings: settings.json cannot be read (${parseErrorText(e)}): moved to ${basename(copy)}, starting from the defaults`)
+    store = makeStore()
+  }
   // Diagnostic: the exact userData + settings file this process uses, and the loaded deepseek key
   // tail — to catch a data-dir mismatch (e.g. sandbox redirect) where the app reads a different file.
   const dk = store.store.notesApiKeys?.deepseek
@@ -168,6 +202,9 @@ export function initSettings(): void {
   // Migrate the legacy single notesModel into the per-provider map, then drop it. OpenRouter model
   // ids look like "vendor/model", so route those to openrouter; everything else to the active
   // provider. (This unmangles the old bug where switching provider left the wrong model behind.)
+  // Settings removed from the app: speech enhancement (DPDFNet) before recognition.
+  for (const gone of ['denoiseEnabled']) legacyStore.delete(gone)
+
   const legacyModel = legacyStore.get('notesModel')
   if (typeof legacyModel === 'string' && legacyModel) {
     if (Object.keys(store.get('notesModels') ?? {}).length === 0) {
@@ -177,8 +214,6 @@ export function initSettings(): void {
     legacyStore.delete('notesModel')
   }
 
-  lastSeenRaw = readRaw()
-  watchSettings()
 }
 
 export function getSettings(): AppSettings {
@@ -191,8 +226,6 @@ export function getSetting<K extends keyof AppSettings>(key: K): AppSettings[K] 
 
 export function setSettings(patch: Partial<AppSettings>): AppSettings {
   store.set(patch)
-  // Remember the exact bytes we just wrote so our OWN watch event is recognised and ignored.
-  lastSeenRaw = readRaw()
   return store.store
 }
 

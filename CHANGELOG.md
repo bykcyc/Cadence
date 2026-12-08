@@ -4,6 +4,123 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Automatic meeting titles (off by default).** With "Automatic titles" on (Settings, automatic
+  processing), a meeting still named by its date gets a title naming its topic once its transcript is
+  ready, or once its notes are, when notes are made after a recording. One short request to the LLM of
+  the notes settings, in the meeting's language: the notes, or up to about 10,000 characters from the
+  beginning, middle and end of the transcript, without its first minute. A recording with fewer than
+  50 words keeps the date. Titles you typed are never replaced, and the folder name never changes (it
+  stays the meeting's id for bots). On any error the date stays, and main.log gets the error without
+  any text or title. A rename box opened before a title arrives and closed without typing changes
+  nothing. Product names the speech engine spells out as words ("один эс", "зуп") come out
+  in their proper form (1С, ЗУП, Битрикс24, Jira), and a title has no long dashes.
+- **"Make the title again"** next to each meeting, and a small "auto" mark on titles made by the model.
+- **"Name meetings without a title"** in Settings, a one-off for meetings recorded before: it first
+  says how many meetings, which provider and which model, then sends one request at a time, can be
+  stopped, and stops by itself after 3 failures in a row. Its progress stays visible when Settings is
+  left and opened again; without an API key or a model it says so before asking anything.
+- The meeting list shows the start time next to the day.
+- The `language` field of meeting.json and of the transcript is filled in, from the words of the
+  transcript (it was always empty).
+- **Seeking in the player.** The player now jumps to any point of a long recording (the app answers
+  the range requests a player makes), and a click on a time in the transcript plays from there.
+- **"Me / Others" from the tracks (off by default, Settings, Recording).** A plain transcript of a
+  call marks what you said into the microphone as "Me" and the rest as "Others", from how loud the
+  microphone and meeting tracks are, with the echo of the meeting sound in the microphone measured
+  and subtracted. Seconds instead of minutes, nothing to install. Where it cannot be told (a live
+  meeting whose meeting track is silent, a silent microphone, no reliable echo estimate) the
+  transcript stays one stream and main.log says why.
+- **"Free speech model memory" (Settings, Recording):** stops the speech recognition engine after 10,
+  15 or 30 minutes without use, giving back about 3.5 GB of video memory on the GPU. Off ("Never") by
+  default: the next dictation would wait for the model to load.
+
+### Changed
+- **Deleting a meeting moves it to the Recycle Bin** instead of deleting it for good. Where the
+  Recycle Bin cannot take it (a records folder on a network share), the app asks whether to delete it
+  for good instead, with Cancel as the default.
+- **A recording that is running or being saved is protected:** delete, transcribe, notes, title and
+  rename are disabled for it. A meeting with a job running (transcript, speakers, notes or title)
+  cannot be deleted until the job is done; renaming stays available. For a meeting whose meeting.json
+  cannot be read, only Delete and Open folder stay available.
+- **API keys no longer reach the window.** The settings page shows only the last 4 characters of a
+  saved key (and of the Hugging Face token); a new key is pasted in to replace it.
+- **The local API port must be 1024-65535.** The field refuses other values; a port that is taken or
+  invalid turns the API off with a notification instead of failing silently.
+- **Video memory on demand.** The speaker detection engine stops after 5 minutes without a job and
+  frees the CUDA cache after each one; while it runs, a speech engine on the GPU that is not working
+  is stopped to make room and started again afterwards when dictation is on.
+- **Exact versions for the local engines.** The speech engine (CPU and GPU) and the speaker detection
+  engine are now installed from fixed version lists (onnx-asr 0.12.0, onnxruntime 1.23.2 with its
+  CUDA 12 set; pyannote.audio 3.4.0, torch 2.6.0, huggingface_hub below 1.0, numpy below 2) and
+  marked with the list they were built from. An engine without a working install, or built from
+  another list, is rebuilt from scratch at its next use; a working engine from an earlier version
+  without the mark is kept as it is. nemo_toolkit is no longer installed.
+- Autostart of the portable build points to the portable exe, not to its temporary unpacked copy.
+- The notes prompt gets the date in the language of the app (it was always Russian).
+- The model shown next to Notes is the one notes will be made with.
+- **The default DeepSeek model is `deepseek-flash`** (the current name; `deepseek-v4-flash` is a
+  retired alias). Only for those who never picked a model. It thinks before it answers by default,
+  so a reply can take longer.
+- The verification flags (`--screenshots`, `--selftest-record`, `--selftest-transcribe`) work in an
+  installed build only with `CADENCE_DEBUG=1` in its environment.
+
+### Fixed
+- **meeting.json changes are no longer lost.** Renames, speaker names, job statuses, notes, the end of
+  a recording and the local API now change meeting.json one at a time: each reads the file again,
+  changes only its own fields, and writes it atomically, trying again for about 1.5 s while Windows
+  keeps the file locked (an antivirus scan, a bot reading it). Before, two changes at the same moment
+  could undo each other, and a write could fail outright on a locked file.
+- **A meeting.json that cannot be read is never overwritten.** Before, a cut-off or hand-edited file
+  was replaced by a fresh record at the next change, losing its title and a bot's `processed` mark.
+  Now the meeting shows "meeting.json damaged" with the reason, and nothing is written until the file
+  is fixed. A file that cannot be read at all for the moment (another program holds it, a cloud file
+  not downloaded yet, a drive or share not connected) shows "meeting.json not available" instead; the
+  list is read again every 10 s while such a meeting is in it, and the local API leaves it out of
+  `?processed=true` and `?processed=false`. Deleting a meeting while its drive is not connected now
+  says so instead of reporting it deleted.
+  Files with a byte order mark and UTF-16 files (Windows PowerShell 5.1 writes those) are read
+  correctly.
+- **The app always opens.** The window and the tray start first; a later part that fails to start is
+  logged and reported in one notification, and a failure before the window shows an error message
+  instead of leaving an invisible process that blocks the next start. A settings.json that cannot be
+  read is kept as `settings.json.broken-<date>` and the settings are reset, with a notification (the
+  API keys must be entered again). A broken dictation history file is set aside the same way, and if
+  even that fails, dictation keeps working with a history kept in memory. Clearing the history also
+  deletes such set-aside copies, since they hold dictated text.
+- **A job started right after launch no longer races the cleanup of the previous run.** At startup
+  the app fixes job statuses a crash left at "queued" or "running"; a transcription or notes started
+  before that is done now waits for it, instead of having its temp audio deleted or its status reset.
+- **An API key pasted with an invisible character works.** Spaces, line breaks and invisible
+  characters (for example a zero-width space copied from a web page) are removed from a key when it
+  is saved and when it is sent.
+- **A transcript or title with "$&" or "{{title}}" goes into the notes prompt as it is.** Before, such
+  text was expanded or filled in again by the prompt template.
+
+### Removed
+- **Noise suppression** (the DPDFNet step before recognition, off by default) and its setting. The
+  `denoise-venv` folder an earlier version may have made in the app data is no longer used; it is
+  left on disk.
+- **Reloading settings.json changed by another program while the app runs.** The settings are read
+  from the file at every use anyway; changed hotkeys now take effect at the next start.
+- The unused `fluent-ffmpeg` dependency.
+
+### Security
+- **Local API:** no `Access-Control-Allow-Origin: *` any more, so web pages can no longer read your
+  meetings through it; requests from web pages and requests to another host name (DNS rebinding) get
+  403. POST needs `Content-Type: application/json` and a body of at most 64 KB; a body that is not
+  JSON is refused with 400 (before, it marked the meeting processed). Meeting ids are checked
+  everywhere (window and API): only `YYYY-MM-DD_HH-MM-SS`, so an id can no longer point outside the
+  records folder. API.md lists the status codes. `GET /meetings` answers 500 when the records folder
+  cannot be read, instead of an empty list.
+- The window can no longer change the records folder or the ML Python path through the settings
+  call (the folder changes only through its folder dialog), nor reach a stored key through a dotted
+  settings name; the audio player serves only a file directly in a meeting folder.
+- API.md: bots should re-read meeting.json right before marking a meeting and change only the
+  `processed` fields; the title can change after a transcript is done, so the folder id is the key.
+
 ## [0.2.21] - 2026-12-07
 
 ### Fixed

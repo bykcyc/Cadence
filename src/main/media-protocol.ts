@@ -1,7 +1,9 @@
-import { protocol, net } from 'electron'
-import { pathToFileURL } from 'node:url'
-import { join, normalize, sep } from 'node:path'
+import { protocol } from 'electron'
+import { join } from 'node:path'
+import { isMeetingId } from '@shared/meeting-id'
+import { isPlainFileName } from './meeting-file'
 import { getRecordsDir } from './settings'
+import { fileResponse } from './media-range'
 
 export const MEDIA_SCHEME = 'tmedia'
 
@@ -12,23 +14,31 @@ export function registerMediaSchemePrivileges(): void {
   ])
 }
 
-/** Serves recorded audio to the renderer as tmedia://m/<meetingId>/<file>. */
+/** The meeting id and file name of a tmedia URL path ("/<meetingId>/<file>", each part encoded), or
+ *  null for anything else: only a file directly in a meeting's own folder is served. */
+export function mediaTarget(pathname: string): { meetingId: string; file: string } | null {
+  const parts = pathname.split('/').filter(Boolean)
+  if (parts.length !== 2) return null
+  let meetingId: string
+  let file: string
+  try {
+    meetingId = decodeURIComponent(parts[0])
+    file = decodeURIComponent(parts[1])
+  } catch {
+    return null // a broken %-escape
+  }
+  if (!isMeetingId(meetingId) || !isPlainFileName(file)) return null
+  return { meetingId, file }
+}
+
+/** Serves recorded audio (and the notes) to the renderer as tmedia://m/<meetingId>/<file>. */
 export function registerMediaProtocol(): void {
   protocol.handle(MEDIA_SCHEME, async (request) => {
     try {
-      const url = new URL(request.url)
-      const parts = decodeURIComponent(url.pathname).split('/').filter(Boolean)
-      const [meetingId, ...rest] = parts
-      const file = rest.join('/')
-      if (!meetingId || !file) return new Response('Bad request', { status: 400 })
-
-      const base = normalize(getRecordsDir())
-      const target = normalize(join(base, meetingId, file))
-      // Prevent path traversal outside the records directory.
-      if (target !== base && !target.startsWith(base + sep)) {
-        return new Response('Forbidden', { status: 403 })
-      }
-      return net.fetch(pathToFileURL(target).toString())
+      const target = mediaTarget(new URL(request.url).pathname)
+      if (!target) return new Response('Bad request', { status: 400 })
+      // Range requests answered (206), so the player can seek in a long recording.
+      return await fileResponse(join(getRecordsDir(), target.meetingId, target.file), target.file, request.headers.get('range'))
     } catch {
       return new Response('Not found', { status: 404 })
     }

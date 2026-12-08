@@ -7,13 +7,25 @@ import {
   useState,
   type ReactNode
 } from 'react'
-import type { AppSettings, JobProgress, Meeting, MlState, RecordingState } from '@shared/types'
+import type {
+  JobProgress,
+  Meeting,
+  MlState,
+  PublicSettings,
+  RecordingState,
+  SecretUpdate,
+  SettingsPatch
+} from '@shared/types'
 import { isRtl, resolveLocale, translate, type Locale } from '@shared/i18n'
 
 type TranslateFn = (key: string, vars?: Record<string, string | number>) => string
 
+/** How long to wait before reading the meetings again while one of them cannot be read right now. */
+const UNAVAILABLE_RETRY_MS = 10_000
+
 interface AppContextValue {
-  settings: AppSettings | null
+  /** The settings without the secrets (only their last 4 characters). */
+  settings: PublicSettings | null
   meetings: Meeting[]
   recording: RecordingState
   ml: MlState
@@ -22,7 +34,11 @@ interface AppContextValue {
   locale: Locale
   t: TranslateFn
   refreshMeetings: () => Promise<void>
-  updateSettings: (patch: Partial<AppSettings>) => Promise<void>
+  updateSettings: (patch: SettingsPatch) => Promise<void>
+  /** Stores an API key or the HF token (write-only). */
+  setSecret: (update: SecretUpdate) => Promise<void>
+  /** Reads the settings again: after a change the main process made (the records folder dialog). */
+  refreshSettings: () => Promise<void>
   toggleRecording: () => Promise<void>
   runTranscription: (id: string, diarize: boolean, numSpeakers?: number) => Promise<void>
   runNotes: (id: string) => Promise<void>
@@ -42,7 +58,7 @@ const initialRecording: RecordingState = {
   repairing: false
 }
 
-function applyTheme(theme: AppSettings['theme']): void {
+function applyTheme(theme: PublicSettings['theme']): void {
   const root = document.documentElement
   const dark =
     theme === 'dark' ||
@@ -50,7 +66,7 @@ function applyTheme(theme: AppSettings['theme']): void {
   root.classList.toggle('dark', dark)
 }
 
-function currentLocale(settings: AppSettings | null): Locale {
+function currentLocale(settings: PublicSettings | null): Locale {
   return resolveLocale(settings?.language ?? 'system', navigator.language)
 }
 
@@ -61,7 +77,7 @@ function applyLocale(locale: Locale): void {
 }
 
 export function AppProvider({ children }: { children: ReactNode }): ReactNode {
-  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [settings, setSettings] = useState<PublicSettings | null>(null)
   const [meetings, setMeetings] = useState<Meeting[]>([])
   const [recording, setRecording] = useState<RecordingState>(initialRecording)
   const [ml, setMl] = useState<MlState>({
@@ -89,16 +105,34 @@ export function AppProvider({ children }: { children: ReactNode }): ReactNode {
     setMeetings(list)
   }, [])
 
-  const updateSettings = useCallback(async (patch: Partial<AppSettings>) => {
+  const updateSettings = useCallback(async (patch: SettingsPatch) => {
     const next = await window.api.settings.set(patch)
     setSettings(next)
     if ('theme' in patch) applyTheme(next.theme)
     if ('language' in patch) applyLocale(currentLocale(next))
   }, [])
 
+  const setSecret = useCallback(async (update: SecretUpdate) => {
+    setSettings(await window.api.settings.setSecret(update))
+  }, [])
+
+  const refreshSettings = useCallback(async () => {
+    setSettings(await window.api.settings.get())
+  }, [])
+
   const toggleRecording = useCallback(async () => {
     await window.api.recording.toggle()
   }, [])
+
+  // A meeting.json that cannot be read right now (another program holds it, a cloud file not yet
+  // downloaded, a drive not connected) sends no change event when it comes back: read the list again
+  // a little later, for as long as such a meeting is in it.
+  const anyUnavailable = meetings.some((m) => m.readErrorKind === 'unavailable')
+  useEffect(() => {
+    if (!anyUnavailable) return
+    const timer = setTimeout(() => void refreshMeetings(), UNAVAILABLE_RETRY_MS)
+    return () => clearTimeout(timer)
+  }, [anyUnavailable, meetings, refreshMeetings])
 
   useEffect(() => {
     let active = true
@@ -158,6 +192,8 @@ export function AppProvider({ children }: { children: ReactNode }): ReactNode {
       t,
       refreshMeetings,
       updateSettings,
+      setSecret,
+      refreshSettings,
       toggleRecording,
       runTranscription,
       runNotes
@@ -173,6 +209,8 @@ export function AppProvider({ children }: { children: ReactNode }): ReactNode {
       t,
       refreshMeetings,
       updateSettings,
+      setSecret,
+      refreshSettings,
       toggleRecording,
       runTranscription,
       runNotes

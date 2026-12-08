@@ -4,6 +4,7 @@ import { RefreshCw, Search, X } from 'lucide-react'
 import type { LlmModelInfo } from '@shared/types'
 import { useApp } from '../state/app'
 import { cn } from '../lib/cn'
+import { ipcErrorText } from '../lib/errors'
 import { filterModels, formatContext, formatPrice, isFree } from '../lib/models'
 import { Button, Spinner } from './ui'
 
@@ -19,12 +20,10 @@ const PAGE = 10
  */
 export function ModelPickerModal({
   current,
-  apiKey,
   onPick,
   onClose
 }: {
   current: string
-  apiKey: string
   onPick: (id: string) => void
   onClose: () => void
 }): ReactNode {
@@ -43,7 +42,8 @@ export function ModelPickerModal({
     setLoading(true)
     setError('')
     try {
-      const res = await window.api.llm.getModels(apiKey)
+      // With the stored OpenRouter key, if there is one: the window never has it.
+      const res = await window.api.llm.getModels()
       if (res.models) {
         catalogCache = res.models
         setModels(res.models)
@@ -51,7 +51,7 @@ export function ModelPickerModal({
         setError(`${t('llm.modelsError')}${res.error ? `: ${res.error}` : ''}`)
       }
     } catch (e) {
-      setError(`${t('llm.modelsError')}: ${e instanceof Error ? e.message : String(e)}`)
+      setError(`${t('llm.modelsError')}: ${ipcErrorText(e)}`)
     } finally {
       setLoading(false)
     }
