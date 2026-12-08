@@ -385,7 +385,9 @@ describe('ChordResolver: bindings and key state', () => {
     early.keydown(Ctrl, 0)
     early.keydown(Alt, 10)
     early.keydown(Del, 20) // the secure screen swallows all three key-ups
-    expect(early.keydown(Space, 5_000)).toEqual([])
+    // Ctrl is stuck too, so the chord "began" at 0, before Alt and Del: they are not taken as
+    // stuck, the press only gets its log line.
+    expect(early.keydown(Space, 5_000)).toEqual([{ type: 'blocked', kind: 'translate', keys: [Del] }])
 
     // Later, a fresh Ctrl+Space works (Alt and Del are forgotten, so it is not Ctrl+Alt+Space).
     const late = make(bindings, { staleKeyMs: 10_000 })
@@ -394,6 +396,49 @@ describe('ChordResolver: bindings and key state', () => {
     late.keydown(Del, 20)
     expect(late.keydown(Ctrl, 30_000)).toEqual([]) // looks like auto-repeat: Ctrl is fresh again
     expect(late.keydown(Space, 30_050)).toEqual([on('plain', 'hold')])
+  })
+
+  it('a chord pressed while a key stuck from before it is held fires after 2 s (Ctrl+Win, 2026-12-08)', () => {
+    const polish: Bound[] = [{ kind: 'polish', keys: [Ctrl, Meta], mode: 'toggle' }]
+    // A key whose key-up was missed, 6 s before the press: forgotten, the press fires on release.
+    const r = make(polish, { stuckKeyMs: 2_000, staleKeyMs: 10_000 })
+    r.keydown(A, 0)
+    r.keydown(Ctrl, 6_000)
+    expect(r.keydown(Meta, 6_050)).toEqual([{ type: 'unstuck', kind: 'polish', keys: [A], ageMs: 6_050 }])
+    expect(r.keyup(Meta)).toEqual([on('polish', 'toggle'), off('polish', 'toggle')])
+    expect(r.keyup(Ctrl)).toEqual([])
+    // The same for a hold-mode chord with a non-modifier key.
+    const h = make([{ kind: 'plain', keys: [Ctrl, Space], mode: 'hold' }], { stuckKeyMs: 2_000 })
+    h.keydown(Shift, 0)
+    h.keydown(Ctrl, 3_000)
+    expect(h.keydown(Space, 3_100)).toEqual([
+      { type: 'unstuck', kind: 'plain', keys: [Shift], ageMs: 3_100 },
+      on('plain', 'hold')
+    ])
+  })
+
+  it('a key pressed on purpose just before the chord still blocks it', () => {
+    const r = make([{ kind: 'polish', keys: [Ctrl, Meta], mode: 'toggle' }], { stuckKeyMs: 2_000 })
+    r.keydown(Shift, 0)
+    r.keydown(Ctrl, 1_000)
+    expect(r.keydown(Meta, 1_100)).toEqual([{ type: 'blocked', kind: 'polish', keys: [Shift] }])
+    expect([...r.keyup(Meta), ...r.keyup(Ctrl), ...r.keyup(Shift)]).toEqual([])
+    // A key that keeps repeating is held for real, however long.
+    const q = make([{ kind: 'polish', keys: [Ctrl, Meta], mode: 'toggle' }], { stuckKeyMs: 2_000 })
+    for (let t = 0; t <= 5_000; t += 500) q.keydown(Shift, t)
+    q.keydown(Ctrl, 5_100)
+    expect(q.keydown(Meta, 5_200)).toEqual([{ type: 'blocked', kind: 'polish', keys: [Shift] }])
+  })
+
+  it('a key going down after the chord keys (Win+Ctrl+Left) is not taken as stuck', () => {
+    const r = make([{ kind: 'polish', keys: [Ctrl, Meta], mode: 'toggle' }], { stuckKeyMs: 2_000 })
+    r.keydown(Meta, 0)
+    r.keydown(Ctrl, 20)
+    r.keydown(Left, 100)
+    r.keyup(Left)
+    // Left again, long after: not a chord key, so nothing at all.
+    expect(r.keydown(Left, 9_000)).toEqual([])
+    expect([...r.keyup(Left), ...r.keyup(Ctrl), ...r.keyup(Meta)]).toEqual([])
   })
 
   it('auto-repeat keeps a long-held key fresh', () => {

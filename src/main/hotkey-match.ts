@@ -68,6 +68,13 @@ export type HotkeyAction =
   /** A longer chord was completed right after a shorter one fired (Ctrl+Space, then Alt for
    *  Ctrl+Alt+Space): the press belongs to the longer one. `from` gets no 'deactivate'. */
   | { type: 'supersede'; from: string; fromMode: HotkeyMode; to: string; mode: HotkeyMode }
+  /** Only for main.log. The chord of `kind` was pressed while `keys` still counted as held from
+   *  before it, silent for `ageMs`: their key-up was missed, so they were forgotten and the chord
+   *  goes on as pressed (see stuckKeyMs). */
+  | { type: 'unstuck'; kind: string; keys: number[]; ageMs: number }
+  /** Only for main.log. All keys of `kind` are down, but `keys` are held too (pressed lately), so it
+   *  does not fire. */
+  | { type: 'blocked'; kind: string; keys: number[] }
 
 export interface ResolverOptions {
   /** How long after a chord fires a longer chord may still take the press over. */
@@ -81,6 +88,12 @@ export interface ResolverOptions {
    *  Ctrl+Alt+Del screen or a UAC prompt swallows them), and a key stuck as "held" would block
    *  every chord or turn Ctrl+Space into Ctrl+Alt+Space. */
   staleKeyMs?: number
+  /** Sooner than staleKeyMs, for the case that matters most: a chord's keys go down while other
+   *  keys still count as held from before it, with no key-down for this long. A key really held
+   *  that long keeps repeating its key-down (or was pressed on purpose just before the chord), so
+   *  these are taken as released and the chord fires. Seen 2026-12-08: a Ctrl+Win press did not
+   *  stop a dictation twice in a row, then fired 10 s later (staleKeyMs). */
+  stuckKeyMs?: number
 }
 
 interface Bound {
@@ -136,11 +149,13 @@ export class ChordResolver {
   private readonly supersedeWindowMs: number
   private readonly taintWindowMs: number
   private readonly staleKeyMs: number
+  private readonly stuckKeyMs: number
 
   constructor(opts: ResolverOptions = {}) {
     this.supersedeWindowMs = opts.supersedeWindowMs ?? 500
     this.taintWindowMs = opts.taintWindowMs ?? 1000
     this.staleKeyMs = opts.staleKeyMs ?? 10_000
+    this.stuckKeyMs = opts.stuckKeyMs ?? 2_000
   }
 
   /** Number of keys currently considered held. */
@@ -194,6 +209,7 @@ export class ChordResolver {
     const exact = this.exactMatch()
     if (!c) {
       if (exact) this.start(exact, now, out)
+      else this.matchPastExtras(code, now, out)
       return out
     }
     // Another key joined the running chord.
@@ -272,6 +288,35 @@ export class ChordResolver {
     for (const [k, at] of [...this.pressed]) {
       if (now - at > this.staleKeyMs && !chord?.has(normalizeKey(k))) this.pressed.delete(k)
     }
+  }
+
+  /** `code` went down and completed every key of a chord, but other keys count as held too. If all
+   *  of them went down before the chord began and have been silent for stuckKeyMs, their key-ups
+   *  were missed: forget them and start the chord ('unstuck'). Otherwise say what blocks it
+   *  ('blocked'); either way main.log gets a line. */
+  private matchPastExtras(code: number, now: number, out: HotkeyAction[]): void {
+    const key = normalizeKey(code)
+    const last = new Map<number, number>() // normalized key -> its latest key-down
+    for (const [k, at] of this.pressed) {
+      const n = normalizeKey(k)
+      last.set(n, Math.max(last.get(n) ?? 0, at))
+    }
+    // The longest chord that is fully down (Ctrl+Alt+Space before Ctrl+Space).
+    const b = this.bindings
+      .filter((x) => x.set.has(key) && x.norm.every((k) => last.has(k)))
+      .sort((x, y) => y.norm.length - x.norm.length)[0]
+    if (!b) return
+    const chordStart = Math.min(...b.norm.map((k) => last.get(k) ?? now))
+    const extras = [...this.pressed].filter(([k]) => !b.set.has(normalizeKey(k)))
+    if (extras.length === 0) return
+    const keys = extras.map(([k]) => k)
+    if (!extras.every(([, at]) => at < chordStart && now - at >= this.stuckKeyMs)) {
+      out.push({ type: 'blocked', kind: b.kind, keys })
+      return
+    }
+    for (const k of keys) this.pressed.delete(k)
+    out.push({ type: 'unstuck', kind: b.kind, keys, ageMs: now - Math.max(...extras.map(([, at]) => at)) })
+    this.start(b, now, out)
   }
 
   private exactMatch(): Bound | null {

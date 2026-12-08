@@ -4,6 +4,19 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-08
+
+### Fixed
+- **A dictation hotkey no longer ignores presses for up to 10 s after a missed key-up.** When the
+  key hook misses the release of some key, that key counts as held, and a chord such as Ctrl+Win did
+  not match until the key was forgotten after 10 s (seen: two presses to stop a dictation did
+  nothing, the third worked). Now, when all keys of a chord go down while other keys still count as
+  held from before it and have been silent for 2 s, those keys are taken as released and the press
+  works. A key pressed on purpose just before the chord, or one that keeps repeating, still blocks it.
+  main.log gets a line for such a press (modifier keys by name, other keys only counted, never which),
+  and a press of a two-modifier chord after presses that did not fire logs the recent modifier keys,
+  to tell a missed key-up from presses the hook never saw.
+
 ## [0.4.4] - 2026-12-08
 
 ### Changed

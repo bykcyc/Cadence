@@ -1,6 +1,7 @@
 import { powerMonitor } from 'electron'
 import { uIOhook, UiohookKey } from 'uiohook-napi'
 import type { HotkeyBinding, HotkeyMode } from '@shared/types'
+import { isModifierKey } from '@shared/hotkey-chords'
 import { ChordResolver, type HotkeyAction } from './hotkey-match'
 import { log } from './logger'
 
@@ -23,6 +24,8 @@ let handlers: Handlers = {
   onSupersede: noop
 }
 let labels = new Map<string, string>()
+/** The modifier keys of each binding (for the press trail in main.log). */
+let bindingMods = new Map<string, number[]>()
 
 // The key hook runs only while something needs it (item 4.3): a binding is on, or the Settings screen
 // is capturing a new hotkey. Off, no keyboard or mouse event reaches this process at all (the hook
@@ -85,6 +88,46 @@ export function labelForKeys(keys: number[]): string {
   return [...keys].sort((a, b) => modifierRank(a) - modifierRank(b)).map(keycodeLabel).join(' + ')
 }
 
+// ---- what main.log may say about keys ----
+// Modifier keys by name, any other key only as "a key": the log must never show what was typed.
+
+function keysText(keys: number[]): string {
+  const mods = keys.filter(isModifierKey).map(keycodeLabel)
+  const others = keys.length - mods.length
+  return [...mods, ...(others ? [others === 1 ? 'another key' : `${others} other keys`] : [])].join(' + ')
+}
+
+// The last modifier presses and releases the hook saw (other keys counted, never named): when a
+// press of a modifier chord does not fire, main.log can show whether the hook saw it.
+const TRAIL_MAX = 24
+const trail: string[] = []
+let trailOthers = 0
+
+function noteKey(code: number, down: boolean): void {
+  if (!isModifierKey(code)) {
+    if (down) trailOthers++
+    return
+  }
+  if (trailOthers) trail.push(`+${trailOthers} key(s)`)
+  trailOthers = 0
+  trail.push(`${keycodeLabel(code)}${down ? '↓' : '↑'}`)
+  if (trail.length > TRAIL_MAX) trail.splice(0, trail.length - TRAIL_MAX)
+}
+
+/** A chord of two or more modifiers (Ctrl+Win) whose every modifier went down at least twice since
+ *  the last chord that fired: most likely an earlier press of it did not fire, so the trail goes to
+ *  main.log. One modifier alone (Ctrl of Ctrl+Space) goes down all day for copy and paste. */
+function missedPresses(kind: string): boolean {
+  const mods = bindingMods.get(kind) ?? []
+  if (mods.length < 2) return false
+  return mods.every((k) => trail.filter((t) => t === `${keycodeLabel(k)}↓`).length >= 2)
+}
+
+function trailText(): string {
+  const items = trailOthers ? [...trail, `+${trailOthers} key(s)`] : trail
+  return items.length ? items.join(' ') : '(none)'
+}
+
 // ---- matching ----
 // Right-hand modifiers count as their left twins (AltGr / right Ctrl: Windows often reports
 // Ctrl+Alt as Ctrl + right Alt), see RIGHT_TO_LEFT in @shared/hotkey-chords.
@@ -93,13 +136,26 @@ function dispatch(actions: HotkeyAction[]): void {
   for (const a of actions) {
     try {
       if (a.type === 'activate') {
-        log('info', 'hotkey activate:', a.kind, `(${labels.get(a.kind) ?? '?'})`)
+        log('info', 'hotkey activate:', a.kind, `(${labels.get(a.kind) ?? '?'})${missedPresses(a.kind) ? `; keys since the last one: ${trailText()}` : ''}`)
+        trail.length = 0
+        trailOthers = 0
         handlers.onActivate(a.kind, a.mode, a.tentative)
       } else if (a.type === 'deactivate') {
         handlers.onDeactivate(a.kind, a.mode)
       } else if (a.type === 'cancel') {
         log('info', 'hotkey cancel:', a.kind, `(${labels.get(a.kind) ?? '?'}): another key joined, a different shortcut`)
         handlers.onCancel(a.kind, a.mode)
+      } else if (a.type === 'unstuck') {
+        log(
+          'info',
+          `hotkey ${a.kind} (${labels.get(a.kind) ?? '?'}): ${keysText(a.keys)} still counted as held, silent for ` +
+            `${(a.ageMs / 1000).toFixed(1)} s (key-up missed): forgotten, the press goes on; keys lately: ${trailText()}`
+        )
+      } else if (a.type === 'blocked') {
+        log(
+          'info',
+          `hotkey ${a.kind} (${labels.get(a.kind) ?? '?'}) not fired: ${keysText(a.keys)} held too; keys lately: ${trailText()}`
+        )
       } else {
         log('info', `hotkey supersede: ${a.from} -> ${a.to} (${labels.get(a.to) ?? '?'}): the longer chord wins`)
         handlers.onSupersede(a.from, a.fromMode, a.to, a.mode)
@@ -117,6 +173,7 @@ function cancelCapture(): void {
 }
 
 function onKeydown(e: { keycode: number }): void {
+  if (!held.has(e.keycode)) noteKey(e.keycode, true) // not auto-repeat
   held.add(e.keycode)
   if (captureCb) {
     // Esc cancels the capture (it is never recorded as a hotkey), even when the window is not
@@ -133,6 +190,7 @@ function onKeydown(e: { keycode: number }): void {
 }
 
 function onKeyup(e: { keycode: number }): void {
+  noteKey(e.keycode, false)
   held.delete(e.keycode)
   if (captureCb) {
     captureCurrent = captureCurrent.filter((k) => k !== e.keycode)
@@ -210,6 +268,7 @@ export function startHotkeys(h: Handlers): void {
 
 export function setBindings(list: { kind: string; binding: HotkeyBinding }[]): void {
   labels = new Map(list.map(({ kind, binding }) => [kind, labelForKeys(binding.keys)]))
+  bindingMods = new Map(list.map(({ kind, binding }) => [kind, binding.keys.filter(isModifierKey)]))
   const { dropped, actions } = resolver.setBindings(
     list.map(({ kind, binding }) => ({ kind, keys: binding.keys, mode: binding.mode }))
   )
