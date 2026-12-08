@@ -5,8 +5,10 @@ import {
   mediaErrorInfo,
   namedError,
   openMic,
+  openSystemAudio,
   openWithin,
-  shouldRetryWithDefaultMic
+  shouldRetryWithDefaultMic,
+  systemModeOf
 } from './streams'
 
 /** A DOMException-like failure, as getUserMedia rejects with. */
@@ -202,5 +204,86 @@ describe('openWithin()', () => {
     expect(((await outcome) as Error).name).toBe('TimeoutError')
     dev.reject(namedError('NotReadableError', 'Could not start audio source'))
     await vi.advanceTimersByTimeAsync(0) // no unhandled rejection
+  })
+})
+
+/** A getDisplayMedia answer: a screen video track and a loopback audio track reporting `deviceId`. */
+function displayStream(deviceId: string | null) {
+  const video = { kind: 'video', stopped: false, stop() { this.stopped = true } }
+  const audio = { kind: 'audio', getSettings: () => (deviceId === null ? {} : { deviceId }) }
+  const tracks: Array<typeof video | typeof audio> = deviceId === undefined ? [video] : [video, audio]
+  const stream = {
+    getVideoTracks: () => tracks.filter((t) => t.kind === 'video'),
+    getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+    removeTrack: (t: unknown) => tracks.splice(tracks.indexOf(t as typeof video), 1)
+  }
+  return { stream: stream as unknown as MediaStream, video }
+}
+
+/** getDisplayMedia stand-in: answers per call (an Error rejects), records the audio constraints. */
+function fakeGdm(...answers: Array<ReturnType<typeof displayStream> | Error>) {
+  const calls: unknown[] = []
+  const gdm = async (c: DisplayMediaStreamOptions): Promise<MediaStream> => {
+    calls.push(c.audio)
+    const a = answers.shift()
+    if (!a) throw new Error('unexpected call')
+    if (a instanceof Error) throw a
+    return a.stream
+  }
+  return { gdm, calls }
+}
+
+describe('systemModeOf()', () => {
+  it('is all output devices only when Chromium reports process loopback', () => {
+    expect(systemModeOf({ deviceId: 'loopbackWithoutChrome' })).toBe('allOutputs')
+    expect(systemModeOf({ deviceId: 'loopback' })).toBe('defaultOutput')
+    expect(systemModeOf({})).toBe('defaultOutput')
+    expect(systemModeOf(undefined)).toBe('defaultOutput')
+  })
+})
+
+describe('openSystemAudio()', () => {
+  it('asks for the default output without restrictOwnAudio, and drops the screen video', async () => {
+    const d = displayStream('loopback')
+    const { gdm, calls } = fakeGdm(d)
+    const r = await openSystemAudio(false, gdm)
+    expect(calls).toEqual([true])
+    expect(r).toMatchObject({ mode: 'defaultOutput', modeFallback: null })
+    expect(r.stream.getVideoTracks()).toEqual([])
+    expect(d.video.stopped).toBe(true)
+  })
+
+  it('asks for all output devices with restrictOwnAudio and confirms it from the settings', async () => {
+    const { gdm, calls } = fakeGdm(displayStream('loopbackWithoutChrome'))
+    const r = await openSystemAudio(true, gdm)
+    expect(calls).toEqual([{ restrictOwnAudio: true }])
+    expect(r).toMatchObject({ mode: 'allOutputs', modeFallback: null })
+  })
+
+  it('keeps the default output, with the reason, when the constraint is ignored', async () => {
+    const { gdm, calls } = fakeGdm(displayStream('loopback'))
+    const r = await openSystemAudio(true, gdm)
+    expect(calls).toHaveLength(1)
+    expect(r.mode).toBe('defaultOutput')
+    expect(r.modeFallback).toContain('"loopback"')
+  })
+
+  it('asks again without the constraint when it makes the request fail', async () => {
+    const { gdm, calls } = fakeGdm(failure('NotSupportedError', 'process loopback unavailable'), displayStream('loopback'))
+    const r = await openSystemAudio(true, gdm)
+    expect(calls).toEqual([{ restrictOwnAudio: true }, true])
+    expect(r.mode).toBe('defaultOutput')
+    expect(r.modeFallback).toContain('NotSupportedError: process loopback unavailable')
+  })
+
+  it('fails with the second error when the default output does not open either', async () => {
+    const { gdm } = fakeGdm(failure('NotSupportedError'), failure('NotReadableError', 'busy'))
+    await expect(openSystemAudio(true, gdm)).rejects.toMatchObject({ name: 'NotReadableError' })
+  })
+
+  it('does not retry a failing default-output request', async () => {
+    const { gdm, calls } = fakeGdm(failure('NotAllowedError'))
+    await expect(openSystemAudio(false, gdm)).rejects.toMatchObject({ name: 'NotAllowedError' })
+    expect(calls).toHaveLength(1)
   })
 })

@@ -22,8 +22,18 @@ let handlers: Handlers = {
   onCancel: noop,
   onSupersede: noop
 }
-let started = false
 let labels = new Map<string, string>()
+
+// The key hook runs only while something needs it (item 4.3): a binding is on, or the Settings screen
+// is capturing a new hotkey. Off, no keyboard or mouse event reaches this process at all (the hook
+// passes every mouse move into JS otherwise).
+let handlersSet = false
+let hookRunning = false
+let bindingCount = 0
+/** stopHotkeys() was called (quit): the hook never starts again. */
+let closed = false
+/** Keys the hook sees held now, as reported (right-hand modifiers not mapped to their left twins). */
+const held = new Set<number>()
 
 // Matching lives in the pure ChordResolver (hotkey-match.ts, unit-tested). A longer chord may take
 // a press over within 500 ms of a shorter one (Ctrl+Space, then Alt = Ctrl+Alt+Space); a hold-mode
@@ -107,6 +117,7 @@ function cancelCapture(): void {
 }
 
 function onKeydown(e: { keycode: number }): void {
+  held.add(e.keycode)
   if (captureCb) {
     // Esc cancels the capture (it is never recorded as a hotkey), even when the window is not
     // focused: the capture is global.
@@ -122,6 +133,7 @@ function onKeydown(e: { keycode: number }): void {
 }
 
 function onKeyup(e: { keycode: number }): void {
+  held.delete(e.keycode)
   if (captureCb) {
     captureCurrent = captureCurrent.filter((k) => k !== e.keycode)
     if (captureCurrent.length === 0 && captureMax.length > 0) {
@@ -138,15 +150,52 @@ function onKeyup(e: { keycode: number }): void {
 /** Key-ups typed on the lock screen or during sleep never reach the hook: forget all held keys
  *  then, or Win and L from Win+L stay "held" and no chord matches until they are pressed again. */
 function clearKeyState(why: string): void {
+  held.clear()
   if (resolver.heldKeys > 0) log('info', `hotkeys: forgot ${resolver.heldKeys} held key(s), ${why}`)
   dispatch(resolver.reset())
 }
 
 let listening = false
 
+/** The keys the hook sees held right now ([] while it is not running): the paste releases them. */
+export function heldKeycodes(): number[] {
+  return hookRunning ? [...held] : []
+}
+
+/** Whether the key hook runs now. */
+export function hookIsRunning(): boolean {
+  return hookRunning
+}
+
+/** Start or stop the key hook as needed: it runs while a binding is on or a hotkey is being captured. */
+function syncHook(): void {
+  const want = !closed && handlersSet && (bindingCount > 0 || captureCb !== null)
+  if (want === hookRunning) return
+  // Keys pressed or released while the hook was off were never seen: start (or end) clean.
+  held.clear()
+  dispatch(resolver.reset())
+  if (want) {
+    try {
+      uIOhook.start()
+      hookRunning = true
+      log('info', `hotkeys: key hook started (${bindingCount} binding(s)${captureCb ? ', capturing a hotkey' : ''})`)
+    } catch (e) {
+      log('error', 'hotkeys: the key hook could not start:', e instanceof Error ? e.message : String(e))
+    }
+  } else {
+    try {
+      uIOhook.stop()
+    } catch {
+      /* ignore */
+    }
+    hookRunning = false
+    log('info', closed ? 'hotkeys: key hook stopped' : 'hotkeys: key hook stopped, no hotkey is on')
+  }
+}
+
 export function startHotkeys(h: Handlers): void {
   handlers = h
-  if (started) return
+  handlersSet = true
   if (!listening) {
     // Once only: a stop + start must not register every listener twice.
     listening = true
@@ -156,8 +205,7 @@ export function startHotkeys(h: Handlers): void {
     powerMonitor.on('unlock-screen', () => clearKeyState('screen unlocked'))
     powerMonitor.on('resume', () => clearKeyState('resumed from sleep'))
   }
-  uIOhook.start()
-  started = true
+  syncHook()
 }
 
 export function setBindings(list: { kind: string; binding: HotkeyBinding }[]): void {
@@ -169,16 +217,14 @@ export function setBindings(list: { kind: string; binding: HotkeyBinding }[]): v
     log('warn', `hotkeys: ${d.kind} (${labels.get(d.kind) ?? '?'}) uses the same keys as ${d.sameAs}, so it is ignored`)
   }
   dispatch(actions)
+  bindingCount = list.length - dropped.length
+  syncHook()
 }
 
+/** Stop the key hook for good (the app quits). */
 export function stopHotkeys(): void {
-  if (!started) return
-  try {
-    uIOhook.stop()
-  } catch {
-    /* ignore */
-  }
-  started = false
+  closed = true
+  syncHook()
 }
 
 /** Begin capturing a key combo for the settings UI. cb fires once: with the combo when the keys
@@ -190,10 +236,14 @@ export function beginCapture(cb: (b: { keys: number[]; label: string } | null) =
   captureCb = cb
   captureCurrent = []
   captureMax = []
+  syncHook()
 }
 
 export function endCapture(): void {
   captureCb = null
   captureCurrent = []
   captureMax = []
+  // Usually called from the capture's own key-up handler: stop the hook (if nothing else needs it)
+  // once that handler has returned, not from inside it.
+  setTimeout(syncHook, 0)
 }

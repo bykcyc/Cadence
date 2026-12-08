@@ -8,6 +8,8 @@
 //                             SYSTEM_FLAT_TALK_MS while the mic heard speech most of that time
 //   outputSplit               the Windows default and default communications outputs are different
 //                             devices, so a call may play where it is not recorded (set from outside)
+//   allOutputsFallback        all output devices were asked for, but only the default output device
+//                             is recorded (set from outside, cleared by a re-open that gets the mode)
 //   writeFailed               a track's file can no longer be written (a full disk, a drive that went
 //                             away): nothing more is saved, until Stop (set from outside)
 // "Flat" is a level below FLAT_LEVEL (see @shared/capture-alerts). Healthy recordings have 30-68 s
@@ -101,6 +103,7 @@ export class TrackWatch {
   private sysTalkMs = 0
   private sysFlat = false
   private outputSplit = false
+  private allOutputsFallback = false
   private writeFailed = false
   private reported = new Set<TrackWarningKind>()
   private notified = new Set<TrackWarningKind>()
@@ -134,6 +137,12 @@ export class TrackWatch {
    *  Windows default and default communications outputs, at the start and on each device change). */
   setOutputSplit(split: boolean): void {
     this.outputSplit = split
+  }
+
+  /** Whether the system track records only the default output although all output devices were
+   *  asked for (the capture reports it with each system track it opens). */
+  setAllOutputsFallback(fallback: boolean): void {
+    this.allOutputsFallback = fallback
   }
 
   /** A track's file can no longer be written (the writer drops all later audio): warned about until
@@ -217,6 +226,7 @@ export class TrackWatch {
     if (this.micFlatUp()) out.push('micFlat')
     if (isReal(system) && this.sysFlat) out.push('systemFlat')
     if (this.outputSplit) out.push('outputSplit')
+    if (this.allOutputsFallback && isReal(system)) out.push('allOutputsFallback')
     return out
   }
 

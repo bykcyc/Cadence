@@ -210,7 +210,10 @@ export function registerIpc(): void {
     return toPublicSettings(next)
   })
   ipcMain.handle(IPC.getVersion, () => app.getVersion())
-  ipcMain.handle(IPC.copyText, (_e, text: string) => clipboard.writeText(text))
+  // Async since Electron 44: the window's copy resolves once the text is on the clipboard.
+  ipcMain.handle(IPC.copyText, async (_e, text: unknown) => {
+    if (typeof text === 'string') await clipboard.writeText(text)
+  })
   ipcMain.handle(IPC.openLogs, () => openLogs())
   ipcMain.handle(IPC.openExternal, (_e, url: string) => {
     if (typeof url === 'string' && /^https:\/\//i.test(url)) void shell.openExternal(url)
@@ -261,7 +264,9 @@ export function registerIpc(): void {
   )
   // The only way the records folder changes from the window (sanitizeSettingsPatch leaves it out).
   ipcMain.handle(IPC.chooseRecordsDir, async (e) => {
+    // Opens at the current folder: since Electron 43 a dialog without defaultPath opens Downloads.
     const res = await dialog.showOpenDialog(windowOf(e), {
+      defaultPath: getSettings().recordsDir,
       properties: ['openDirectory', 'createDirectory']
     })
     if (res.canceled || res.filePaths.length === 0) return null

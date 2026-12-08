@@ -107,6 +107,10 @@ export interface AppSettings {
   /** Not used: system audio is always the Windows default output device, which the capture follows.
    *  Kept so older settings files still load. */
   outputDeviceId: string | null
+  /** System audio from every app on every output device (Windows process loopback, getDisplayMedia
+   *  with restrictOwnAudio), instead of the Windows default output only. Off by default: the new Teams
+   *  desktop records as silence in this mode, and it delivers nothing while no app plays. */
+  captureAllOutputs: boolean
   audioFormat: AudioFormat
   keepMixed: boolean
   captureSampleRate: number
@@ -326,7 +330,13 @@ export interface RecorderStartConfig {
   meetingId: string
   sampleRate: number
   micDeviceId: string | null
+  /** Record the system audio of all output devices (AppSettings.captureAllOutputs). */
+  allOutputs: boolean
 }
+
+/** Where the system track's audio comes from: the loopback of the Windows default output device, or
+ *  the audio of every app on any output device (process loopback, Cadence's own sound left out). */
+export type SystemCaptureMode = 'defaultOutput' | 'allOutputs'
 
 /** What happened to one capture track, reported to main (main.log, warnings, meeting.json).
  *  How it started: 'live' = capturing from the requested device (or the default one, when none is
@@ -367,6 +377,11 @@ export type RecorderEvent = (
       error?: CaptureError
       /** 'live' / 'fallback': this device replaced an earlier one mid-recording (a re-open). */
       reopened?: boolean
+      /** System, 'live': what the track records (see SystemCaptureMode). */
+      mode?: SystemCaptureMode
+      /** System, 'live': all output devices were asked for, but the default output is recorded
+       *  instead; why (the error, or the setting Chromium reported). */
+      modeFallback?: string
     }
   // The audio devices at the start (atStart), or what changed in them during the recording: a
   // one-line summary for main.log.
@@ -410,6 +425,8 @@ export interface LevelUpdate {
  *  could not follow it; 'micFallback': the default mic is recorded instead of the chosen one;
  *  'micFlat' / 'systemFlat': the track has been near-silent too long; 'outputSplit': calls may play on
  *  another output device than the one recorded (notified only when found at the start);
+ *  'allOutputsFallback': all output devices were asked for, but only the Windows default output device
+ *  is recorded (the mode is not supported here);
  *  'writeFailed': a track's file can no longer be written (a full disk, a drive that went away), so
  *  the audio is not saved any more (stays until Stop; its notification is the recorder's own notice);
  *  'startFailed': the recording could not start (stays until the next start, or until dismissed). */
@@ -420,6 +437,7 @@ export type CaptureAlertKind =
   | 'micFlat'
   | 'systemFlat'
   | 'outputSplit'
+  | 'allOutputsFallback'
   | 'writeFailed'
   | 'startFailed'
 

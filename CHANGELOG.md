@@ -4,6 +4,40 @@ All notable changes to **Cadence** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **"Record all output devices" (off by default, Settings, Recording).** The meeting track records
+  what every app plays on any output device (Windows process loopback), not only the Windows default
+  output, so switching headphones or a call that plays on the communications device no longer loses
+  the other side. Cadence's own sound is left out. Whether Windows granted the mode is read from the
+  track itself; where it is not available, the default output is recorded as before, with a warning
+  and a line in main.log. Known limits, also in the setting's hint: the new Teams desktop app records
+  as silence in this mode, notifications are recorded too, and a recording started while nothing
+  plays can lose the meeting track after about 12 seconds (it is then opened again, the gap filled
+  with silence). The re-open on device changes and the track warnings stay on as a safety net. The
+  level check in Settings uses the same mode.
+
+### Changed
+- **Electron 45** (45.6.1, Chromium 156, Node 24) instead of the unsupported Electron 33: security
+  fixes again. The clipboard calls are awaited (async since Electron 44), the renderer console is read
+  in the new event format, a window that never gets "ready-to-show" (electron#54025) is shown after
+  its page has loaded, the start-at-login entry no longer passes the removed openAsHidden (a minimized
+  start stays the --hidden argument), and "Choose folder" opens at the current records folder instead
+  of Downloads. `npm run dev` and `npm start` fetch the Electron binary first (`npx install-electron
+  --no`), since the package no longer downloads it on install. CI runs on Node 24.
+- **Paste and copy without PowerShell.** Dictation's Ctrl+V and read-aloud's Ctrl+C are sent from the
+  app itself through the key hook library, with the same safety steps as before (release the held
+  modifiers, wait about 80 ms, then a clean Ctrl+V). This drops a PowerShell start per paste (0.7-0.9
+  s), so read-aloud starts almost a second sooner.
+- **The clipboard comes back whole.** With "Restore clipboard" on, and after read-aloud's copy, every
+  format is put back (an image, copied files, an Office range), not only its text; and nothing is put
+  back over something you copied in the meantime.
+- The global key hook runs only while a hotkey is on (dictation or read-aloud) or one is being set in
+  Settings; with both off, no key or mouse event reaches the app.
+- The meeting audio is kept flowing while the window is minimized: a constant, inaudible signal keeps
+  the recorder's audio engine from being throttled.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

@@ -331,6 +331,37 @@ describe('TrackWatch: output split', () => {
   })
 })
 
+describe('TrackWatch: all output devices not available', () => {
+  it('shows once the recording is confirmed, after the output split, and notifies once', () => {
+    const w = new TrackWatch()
+    w.setTrack('mic', 'live')
+    w.setTrack('system', 'live')
+    w.setAllOutputsFallback(true)
+    w.setOutputSplit(true)
+    expect(w.diff()).toEqual({ raised: [], cleared: [], notify: [] })
+    w.arm()
+    expect(w.active()).toEqual(['outputSplit', 'allOutputsFallback'])
+    expect(w.diff().notify).toEqual(['outputSplit', 'allOutputsFallback'])
+  })
+
+  it('clears when a re-open gets all output devices, without a second notification', () => {
+    const w = liveWatch()
+    w.setAllOutputsFallback(true)
+    w.diff()
+    w.setAllOutputsFallback(false)
+    expect(w.diff()).toEqual({ raised: [], cleared: ['allOutputsFallback'], notify: [] })
+    w.setAllOutputsFallback(true)
+    expect(w.diff()).toEqual({ raised: ['allOutputsFallback'], cleared: [], notify: [] })
+  })
+
+  it('gives way to systemFailed while the system track records nothing', () => {
+    const w = liveWatch()
+    w.setAllOutputsFallback(true)
+    w.setTrack('system', 'ended')
+    expect(w.active()).toEqual(['systemFailed'])
+  })
+})
+
 describe('TrackWatch: a file that can no longer be written', () => {
   it('shows only once the recording is confirmed', () => {
     const w = new TrackWatch()

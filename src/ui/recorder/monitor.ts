@@ -1,5 +1,5 @@
 import { DEVICE_OPEN_TIMEOUT_MS } from '@shared/capture-alerts'
-import { getSystemStream, mediaErrorInfo, openMic, openWithin, type MicFallback } from './streams'
+import { mediaErrorInfo, openMic, openSystemAudio, openWithin, type MicFallback } from './streams'
 
 export interface LevelMonitor {
   stop: () => void
@@ -24,6 +24,7 @@ function failure(err: unknown): string {
  *  (and the mic it already opened) running for good. A device that opens later is stopped at once. */
 export async function startLevelMonitor(
   micDeviceId: string | null,
+  allOutputs: boolean,
   onLevel: (level: { mic: number; system: number }) => void
 ): Promise<LevelMonitor> {
   const ctx = new AudioContext()
@@ -45,7 +46,13 @@ export async function startLevelMonitor(
     console.warn(`level check: the microphone did not open (${failure(err)})`)
   }
   try {
-    systemStream = await openWithin(getSystemStream(), DEVICE_OPEN_TIMEOUT_MS, 'system audio', stopStream)
+    const system = await openWithin(openSystemAudio(allOutputs), DEVICE_OPEN_TIMEOUT_MS, 'system audio', (late) =>
+      stopStream(late.stream)
+    )
+    systemStream = system.stream
+    if (system.modeFallback) {
+      console.warn(`level check: all output devices are not available (${system.modeFallback}), showing the default output`)
+    }
   } catch (err) {
     console.warn(`level check: the system audio did not open (${failure(err)})`)
   }

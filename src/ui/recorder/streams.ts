@@ -1,4 +1,4 @@
-import type { CaptureError } from '@shared/types'
+import type { CaptureError, SystemCaptureMode } from '@shared/types'
 
 /** The chosen mic did not open and the default mic is used instead: which one was asked for, and why
  *  it failed (the original error). */
@@ -145,15 +145,79 @@ export async function openMic(
   }
 }
 
-/** Acquire the system audio: Windows loopback of the default output device. Main answers every
- *  getDisplayMedia() with a screen and loopback audio (src/main/display-media.ts), so no picker shows
- *  and no click is needed, also for a re-open mid-recording. The screen video track that comes with
- *  it is stopped and removed at once. */
-export async function getSystemStream(): Promise<MediaStream> {
-  const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+type GetDisplayMedia = (constraints: DisplayMediaStreamOptions) => Promise<MediaStream>
+
+const browserGetDisplayMedia: GetDisplayMedia = (constraints) =>
+  navigator.mediaDevices.getDisplayMedia(constraints)
+
+/** The device id Chromium reports for process loopback: the audio of every app on any output device,
+ *  without this app's own (Windows 10 2004+ / 11, Electron 43.4+, getDisplayMedia with
+ *  restrictOwnAudio answered with 'loopback'). The default output's loopback reports 'loopback'. */
+export const ALL_OUTPUTS_DEVICE_ID = 'loopbackWithoutChrome'
+
+/** The audio constraints of a system-audio request. restrictOwnAudio is not in TypeScript's DOM types
+ *  yet; Chromium takes it and then captures every app but this one (process loopback). */
+function systemAudioConstraints(allOutputs: boolean): boolean | MediaTrackConstraints {
+  return allOutputs ? ({ restrictOwnAudio: true } as MediaTrackConstraints) : true
+}
+
+/** What an open system-audio track records, from its settings: all output devices only when Chromium
+ *  says so (deviceId 'loopbackWithoutChrome'). */
+export function systemModeOf(settings: MediaTrackSettings | undefined): SystemCaptureMode {
+  return settings?.deviceId === ALL_OUTPUTS_DEVICE_ID ? 'allOutputs' : 'defaultOutput'
+}
+
+export interface SystemOpenResult {
+  stream: MediaStream
+  /** What the system track records (see systemModeOf); 'defaultOutput' when the stream has no audio
+   *  track. */
+  mode: SystemCaptureMode
+  /** All output devices were asked for but are not what opened: why (the request's error, or the
+   *  setting Chromium reported). null when they were not asked for, or they opened. */
+  modeFallback: string | null
+}
+
+function dropVideo(stream: MediaStream): MediaStream {
   for (const track of stream.getVideoTracks()) {
     track.stop()
     stream.removeTrack(track)
   }
   return stream
 }
+
+/**
+ * Acquire the system audio. Main answers every getDisplayMedia() with a screen and loopback audio
+ * (src/main/display-media.ts), so no picker shows and no click is needed, also for a re-open
+ * mid-recording. The screen video track that comes with it is stopped and removed at once.
+ *
+ * `allOutputs` false: the loopback of the Windows default output device. `allOutputs` true (item 4.2):
+ * asked with restrictOwnAudio, which Chromium turns into process loopback, the audio of every app on
+ * any output device. Whether it did is read from the track's settings: when it did not (an older
+ * Windows, a Chromium that ignores the constraint), the stream is the default output's loopback and
+ * is kept, with the reason in `modeFallback`. A request the constraint makes fail is asked again
+ * without it.
+ */
+export async function openSystemAudio(
+  allOutputs: boolean,
+  getDisplayMedia: GetDisplayMedia = browserGetDisplayMedia
+): Promise<SystemOpenResult> {
+  let stream: MediaStream
+  let modeFallback: string | null = null
+  try {
+    stream = await getDisplayMedia({ video: true, audio: systemAudioConstraints(allOutputs) })
+  } catch (err) {
+    if (!allOutputs) throw err
+    const { name, message } = mediaErrorInfo(err)
+    modeFallback = `the request failed (${name}: ${message || 'no message'})`
+    stream = await getDisplayMedia({ video: true, audio: true })
+  }
+  dropVideo(stream)
+  const audio = stream.getAudioTracks()[0]
+  const settings = audio?.getSettings()
+  const mode = systemModeOf(settings)
+  if (allOutputs && modeFallback === null && mode !== 'allOutputs' && audio) {
+    modeFallback = `not supported here (the track reports device "${settings?.deviceId ?? ''}")`
+  }
+  return { stream, mode, modeFallback: allOutputs ? modeFallback : null }
+}
+
