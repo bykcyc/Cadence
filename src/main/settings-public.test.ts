@@ -70,9 +70,20 @@ describe('sanitizeSettingsPatch', () => {
       overlayOpacity: 0.9,
       dictateHotkey: { keys: [29, 57], mode: 'hold', label: 'Ctrl + Space' },
       notesModels: { openrouter: 'test/model' },
-      asrIdleUnloadMin: 0
+      asrIdleUnloadMin: 0,
+      asrModel: 'parakeet-v3',
+      asrChunking: 'fixed',
+      asrQuant: 'fp32',
+      diarEngine: 'pyannote-3.1'
     })
   }
+
+  it('takes only the known experimental speech and speaker engines', () => {
+    const ok = { asrModel: 'gigaam-v3-e2e', asrChunking: 'vad', asrQuant: 'int8', diarEngine: 'nemotron' }
+    expect(sanitizeSettingsPatch(ok, current()).patch).toEqual(ok)
+    const bad = { asrModel: 'whisper', asrChunking: 'blind', asrQuant: 'fp16', diarEngine: 'pyannote-4' }
+    expect(sanitizeSettingsPatch(bad, current()).dropped.sort()).toEqual(['asrChunking', 'asrModel', 'asrQuant', 'diarEngine'])
+  })
 
   it('takes only the offered idle times for the speech model', () => {
     for (const ok of [0, 10, 15, 30]) {

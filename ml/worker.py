@@ -47,7 +47,24 @@ from pydantic import BaseModel
 import uvicorn
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# The default is pyannote 3.1 in ml-venv. The app starts this same worker in another environment for
+# the experimental engine "community-1" (pyannote.audio 4, see requirements-community1.txt).
 DIAR_MODEL = os.environ.get("PYANNOTE_MODEL", "pyannote/speaker-diarization-3.1")
+
+
+def _pyannote_major() -> int:
+    try:
+        from importlib.metadata import version
+
+        return int(version("pyannote.audio").split(".")[0])
+    except Exception:  # noqa: BLE001
+        return 3
+
+
+PYANNOTE_MAJOR = _pyannote_major()
+# pyannote 4 peaks at about 9.5 GB of video memory in its embedding step with the default batch
+# (pyannote-audio issue #1963); a batch of 4 avoids that. pyannote 3.1 keeps its own default.
+_EMB_BATCH = os.environ.get("PYANNOTE_EMBEDDING_BATCH", "4" if PYANNOTE_MAJOR >= 4 else "")
 
 _diar = None
 _diar_lock = threading.Lock()
@@ -79,7 +96,11 @@ def get_diar(hf_token: str):
 
             torch.load = _load_full_weights
             try:
-                pipe = Pipeline.from_pretrained(DIAR_MODEL, use_auth_token=hf_token)
+                if PYANNOTE_MAJOR >= 4:
+                    # pyannote.audio 4 takes `token` (huggingface_hub 1.0 removed use_auth_token).
+                    pipe = Pipeline.from_pretrained(DIAR_MODEL, token=hf_token or None)
+                else:
+                    pipe = Pipeline.from_pretrained(DIAR_MODEL, use_auth_token=hf_token)
             finally:
                 torch.load = _orig_load
             if pipe is None:
@@ -87,8 +108,14 @@ def get_diar(hf_token: str):
                     "pyannote pipeline failed to load — check the HF token and that the "
                     f"model '{DIAR_MODEL}' license has been accepted on huggingface.co"
                 )
+            if _EMB_BATCH.strip():
+                try:
+                    pipe.embedding_batch_size = int(_EMB_BATCH)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[diar] embedding_batch_size not set: {e}", flush=True)
             if DEVICE == "cuda":
                 pipe.to(torch.device("cuda"))
+            print(f"[diar] pipeline {DIAR_MODEL} loaded (pyannote.audio {PYANNOTE_MAJOR}.x)", flush=True)
             _diar = pipe
     return _diar
 
@@ -116,6 +143,17 @@ _DIAR_STEP_BASE = {"segmentation": 0.0, "speaker_counting": 0.45, "embeddings": 
 _DIAR_STEP_SPAN = {"segmentation": 0.45, "speaker_counting": 0.0, "embeddings": 0.45, "discrete_diarization": 0.05}
 
 
+def _audio_input(audio_path: str):
+    """pyannote 3 reads the file itself. pyannote 4 would decode it with torchcodec, which needs
+    FFmpeg's shared libraries installed in Windows: it gets the samples instead (16 kHz mono WAV)."""
+    if PYANNOTE_MAJOR < 4:
+        return audio_path
+    import soundfile as sf
+
+    data, sr = sf.read(audio_path, dtype="float32", always_2d=True)
+    return {"waveform": torch.from_numpy(data.T.copy()), "sample_rate": sr}
+
+
 def _diarize_stream(pipe, audio_path: str, kwargs: dict) -> Iterator[str]:
     """Run pyannote in a worker thread while a progress hook feeds a queue, so we can yield NDJSON
     {"type":"progress","value":0..1} lines LIVE, then a final {"type":"result","data":{segments}}.
@@ -136,7 +174,9 @@ def _diarize_stream(pipe, audio_path: str, kwargs: dict) -> Iterator[str]:
     def run():
         try:
             with torch.inference_mode():
-                ann = pipe(audio_path, hook=hook, **kwargs)
+                ann = pipe(_audio_input(audio_path), hook=hook, **kwargs)
+            # pyannote 4 returns DiarizeOutput; its speaker_diarization is the Annotation 3.x returned.
+            ann = getattr(ann, "speaker_diarization", ann)
             holder["segments"] = [
                 {"start": float(t.start), "end": float(t.end), "speaker": lbl}
                 for t, _, lbl in ann.itertracks(yield_label=True)

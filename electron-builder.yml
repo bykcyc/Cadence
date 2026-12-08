@@ -37,7 +37,10 @@ extraResources:
     filter:
       - worker.py
       - onnx_worker.py
+      - asr_chunking.py
+      - asr_models.py
       - requirements.txt
+      - requirements-*.txt
       - constraints-*.txt
   # Tray + window icons loaded by absolute path at runtime.
   - from: resources/tray-idle.png
@@ -46,6 +49,9 @@ extraResources:
     to: tray-recording.png
   - from: resources/icon.png
     to: icon.png
+  # Licenses of the models and programs downloaded on first use (CC BY attribution, OpenMDW).
+  - from: THIRD_PARTY_LICENSES.md
+    to: THIRD_PARTY_LICENSES.md
 
 win:
   target:

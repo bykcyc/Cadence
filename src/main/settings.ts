@@ -111,6 +111,11 @@ function makeStore(): Store<AppSettings> {
       asrDevice: 'cpu',
       speakersFromTracks: false,
       asrIdleUnloadMin: 0,
+      // Experimental (phase 3): the defaults are the tested engines and the old blind cuts.
+      asrModel: 'parakeet-v3',
+      asrChunking: 'fixed',
+      asrQuant: 'fp32',
+      diarEngine: 'pyannote-3.1',
       notesProvider: 'deepseek',
       notesModels: {},
       notesApiKey: null,

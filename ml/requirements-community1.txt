@@ -1,0 +1,9 @@
+# The experimental diarization environment with pyannote speaker-diarization-community-1
+# (diar-community1-venv). The app installs torch 2.8.0 + torchaudio 2.8.0 for CUDA 12.6 and this file,
+# every version pinned by constraints-diarization-community1.txt. pyannote.audio 4 takes `token=`
+# and huggingface_hub 1.x or newer; the default pyannote 3.1 environment stays as it is.
+pyannote.audio==4.0.7
+torchcodec==0.7.0
+fastapi
+uvicorn[standard]
+soundfile

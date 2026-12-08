@@ -1,6 +1,7 @@
 // Shared domain types used by main, preload and renderer.
 
 import type { LanguageSetting } from './i18n'
+import type { AsrChunking, AsrModelId, AsrQuant, DiarEngine } from './asr-models'
 
 export type ArtifactStatus = 'none' | 'queued' | 'running' | 'done' | 'error'
 
@@ -127,6 +128,16 @@ export interface AppSettings {
   // memory back (about 3.5 GB of video memory on the GPU); 0 keeps it running. A dictation after
   // that waits for the model to load again.
   asrIdleUnloadMin: number
+  // Experimental (phase 3), opt-in until tested on the user's meetings; see shared/asr-models.ts.
+  // The speech model: Parakeet v3 (multilingual, default) or a candidate for Russian.
+  asrModel: AsrModelId
+  // 'fixed' (blind 120 s cuts, the old path) or 'vad' (cut only in pauses). GigaAM always uses 'vad'.
+  asrChunking: AsrChunking
+  // Speech model weights on the CPU: 'fp32' or 'int8'. The GPU always uses fp32.
+  asrQuant: AsrQuant
+  // Speaker detection for "By speakers": pyannote 3.1 (default, also the fallback), pyannote
+  // community-1 or Nemotron 3 Diarization.
+  diarEngine: DiarEngine
   // Meeting notes (iteration 3).
   notesProvider: NotesProvider
   // Legacy single model (kept for migration). New code reads notesModels[notesProvider].
@@ -470,6 +481,9 @@ export interface TranscriptFile {
   createdAt: string
   /** Set only when part of the recording could not be recognized. Absent in older files. */
   partial?: TranscriptPartial
+  /** Speaker detection used every speaker slot it has (Nemotron: 8): more people may have spoken
+   *  than it could tell apart. Absent otherwise. */
+  speakerSlotsFull?: boolean
   segments: TranscriptSegment[]
   text: string
 }

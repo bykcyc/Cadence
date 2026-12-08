@@ -580,7 +580,7 @@ async function recognizeSegment(
   try {
     await mkdir(dir, { recursive: true })
     await writeFile(wav, Buffer.from(buffer))
-    const result = await transcribeAudio(wav)
+    const result = await transcribeAudio(wav, undefined, { purpose: 'dictation' })
     const partial = (result.failed_chunks ?? 0) > 0
     if (partial) {
       log('warn', `dictation #${sessionId}: segment ${index}: ${result.failed_chunks} of ${result.total_chunks} chunks not recognized`)

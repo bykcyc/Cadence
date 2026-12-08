@@ -21,6 +21,7 @@
     "src/main/**/*",
     "src/preload/**/*",
     "src/shared/**/*",
+    "scripts/eval/**/*.ts",
     "electron.vite.config.ts"
   ]
 }
