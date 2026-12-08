@@ -14,7 +14,7 @@ import { getSettings } from '../settings'
 import { normalizePartial, segmentsToText } from '../transcript'
 import { formatDateTime } from '@shared/datetime'
 import { CHAT_ENDPOINTS } from '../providers/chat'
-import { currentApiKey, currentModel, fillNotesPrompt } from '@shared/notes'
+import { currentApiKey, currentModel, effectiveNotesPrompt, fillNotesPrompt } from '@shared/notes'
 import { broadcast } from '../broadcast'
 import { mainLocale, mt } from '../i18n'
 import { log } from '../logger'
@@ -86,7 +86,7 @@ export async function runNotes(meetingId: string, opts: { autoTitle?: boolean } 
     const fromPartial = normalizePartial(file.partial) !== undefined
     const transcriptText = segmentsToText(file.segments, meeting.speakers)
 
-    const prompt = fillNotesPrompt(settings.notesPrompt, {
+    const prompt = fillNotesPrompt(effectiveNotesPrompt(settings.notesPrompt, mainLocale()), {
       transcript: transcriptText,
       date: formatDateTime(meeting.createdAt, mainLocale()),
       title: meeting.title,

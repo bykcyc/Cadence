@@ -1,6 +1,13 @@
 import { describe, it, expect } from 'vitest'
 import type { AppSettings } from './types'
-import { cleanSecret, currentApiKey, fillNotesPrompt } from './notes'
+import {
+  DEFAULT_NOTES_PROMPT,
+  DEFAULT_NOTES_PROMPT_RU,
+  cleanSecret,
+  currentApiKey,
+  effectiveNotesPrompt,
+  fillNotesPrompt
+} from './notes'
 
 describe('cleanSecret', () => {
   it('keeps printable ASCII only', () => {
@@ -33,5 +40,24 @@ describe('fillNotesPrompt', () => {
   })
   it('leaves other braces alone', () => {
     expect(fillNotesPrompt('{{other}} {title}', values)).toBe('{{other}} {title}')
+  })
+})
+
+describe('effectiveNotesPrompt', () => {
+  it('gives the Russian default while the stored prompt is still the general one', () => {
+    expect(effectiveNotesPrompt(DEFAULT_NOTES_PROMPT, 'ru')).toBe(DEFAULT_NOTES_PROMPT_RU)
+    expect(effectiveNotesPrompt(DEFAULT_NOTES_PROMPT.replace(/\n/g, '\r\n'), 'ru')).toBe(DEFAULT_NOTES_PROMPT_RU)
+    expect(effectiveNotesPrompt('', 'ru')).toBe(DEFAULT_NOTES_PROMPT_RU)
+    expect(effectiveNotesPrompt(undefined, 'en')).toBe(DEFAULT_NOTES_PROMPT)
+    expect(effectiveNotesPrompt(DEFAULT_NOTES_PROMPT, 'de')).toBe(DEFAULT_NOTES_PROMPT)
+  })
+
+  it('keeps a prompt the user wrote, in any language', () => {
+    expect(effectiveNotesPrompt('Synthetic prompt {{transcript}}', 'ru')).toBe('Synthetic prompt {{transcript}}')
+  })
+
+  it('has the placeholders the notes job fills', () => {
+    for (const p of [DEFAULT_NOTES_PROMPT_RU, DEFAULT_NOTES_PROMPT]) expect(p).toContain('{{transcript}}')
+    expect(DEFAULT_NOTES_PROMPT_RU).toContain('{{date}}')
   })
 })

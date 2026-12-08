@@ -62,8 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SHA-256 before use, to build the local engines; the app no longer downloads and runs uv's install
   script from the internet.
 - Autostart of the portable build points to the portable exe, not to its temporary unpacked copy.
-- The notes prompt gets the date in the language of the app (it was always Russian).
+- The notes prompt gets the date with the day of the week, in the language of the app (it was always
+  Russian, without the weekday): deadlines like "by Friday" get the right date.
 - The model shown next to Notes is the one notes will be made with.
+- **A new default notes prompt in Russian.** With the app in Russian, the default notes prompt is a
+  new one, checked on synthetic meetings (deadlines get their dates right). A prompt you edited is kept;
+  other languages keep the general default.
 - **The default DeepSeek model is `deepseek-flash`** (the current name; `deepseek-v4-flash` is a
   retired alias). Only for those who never picked a model. It thinks before it answers by default,
   so a reply can take longer.

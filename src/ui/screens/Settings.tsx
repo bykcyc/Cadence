@@ -13,7 +13,7 @@ import {
   roleName,
   type DeviceEntry
 } from '../recorder/devices'
-import { DEFAULT_NOTES_PROMPT, DEFAULT_MODELS } from '@shared/notes'
+import { DEFAULT_MODELS, defaultNotesPrompt, effectiveNotesPrompt } from '@shared/notes'
 import { DEFAULT_POLISH_PROMPT } from '@shared/dictation'
 import { findDuplicate, isModifierOnly } from '@shared/hotkey-chords'
 import { captureAlertMessage, meterFraction } from '@shared/capture-alerts'
@@ -580,7 +580,7 @@ function DictationSection(): ReactNode {
 }
 
 export function SettingsScreen(): ReactNode {
-  const { settings, updateSettings, setSecret, refreshSettings, t } = useApp()
+  const { settings, updateSettings, setSecret, refreshSettings, t, locale } = useApp()
   const [version, setVersion] = useState('')
   useEffect(() => void window.api.app.getVersion().then(setVersion), [])
   // Audio devices with Windows' role entries ('default', 'communications'), kept up to date.
@@ -930,14 +930,14 @@ export function SettingsScreen(): ReactNode {
                 {t('field.template')}
               </span>
               <button
-                onClick={() => set({ notesPrompt: DEFAULT_NOTES_PROMPT })}
+                onClick={() => set({ notesPrompt: defaultNotesPrompt(locale) })}
                 className="text-xs font-medium text-accent-600 hover:underline dark:text-accent-300"
               >
                 {t('common.reset')}
               </button>
             </div>
             <textarea
-              value={settings.notesPrompt}
+              value={effectiveNotesPrompt(settings.notesPrompt, locale)}
               onChange={(e) => set({ notesPrompt: e.target.value })}
               rows={7}
               className="app-no-drag w-full resize-y rounded-lg border border-neutral-200 bg-white p-3 font-mono text-xs leading-relaxed text-neutral-800 focus:border-accent-400 focus:outline-none dark:border-neutral-600 dark:bg-neutral-900 dark:text-neutral-100"
