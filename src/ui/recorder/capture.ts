@@ -3,13 +3,14 @@ import type {
   OutputSplit,
   RecorderEvent,
   RecorderStartConfig,
-  RecorderTrack
+  RecorderTrack,
+  SystemCaptureMode
 } from '@shared/types'
 import { translate, type Locale } from '@shared/i18n'
 import { DEVICE_LIST_TIMEOUT_MS, DEVICE_OPEN_TIMEOUT_MS } from '@shared/capture-alerts'
 import { PCM_WORKLET_SOURCE } from './pcm-worklet'
 import {
-  getSystemStream,
+  openSystemAudio,
   mediaErrorInfo,
   namedError,
   openMic,
@@ -39,6 +40,8 @@ const DEVICE_SETTLE_MS = 1_000
 const REOPEN_MIN_INTERVAL_MS = 5_000
 /** A failed re-open is tried again this many times before it waits for the next device event. */
 const REOPEN_RETRIES = 2
+/** Level of the keep-alive tone (see start): -120 dBFS, far below hearing and below the 16-bit LSB. */
+const KEEP_ALIVE_LEVEL = 1e-6
 
 interface TrackPipeline {
   /** The device stream; null for a zero-filled pipeline. */
@@ -70,6 +73,10 @@ interface CaptureRun {
   meetingId: string
   /** The mic that was asked for (null = the default one), for the track reports and re-opens. */
   micDeviceId: string | null
+  /** The system track records all output devices (item 4.2), at the start and on every re-open. */
+  allOutputs: boolean
+  /** What the system track's current device records (null = none opened yet). */
+  systemMode: SystemCaptureMode | null
   active: boolean
   /** Devices that opened only after their wait had timed out, until they are connected. */
   late: Partial<Record<RecorderTrack, LateTrack>>
@@ -88,6 +95,8 @@ interface CaptureRun {
 interface CaptureState {
   ctx: AudioContext
   sink: GainNode
+  /** Keeps the context's output from being digital silence (see start). */
+  keepAlive: ConstantSourceNode
   flushSamples: number
   pipelines: Partial<Record<RecorderTrack, TrackPipeline>>
   levelTimer: number | null
@@ -101,6 +110,13 @@ interface OpenedTrack {
   stream: MediaStream
   audio: MediaStreamTrack
   fallback: MicFallback | null
+  /** System audio: what it records, and why not all output devices when they were asked for. */
+  system?: SystemOpened
+}
+
+interface SystemOpened {
+  mode: SystemCaptureMode
+  modeFallback: string | null
 }
 
 /** A device that opened after its wait had timed out: the device list from before its open (the
@@ -171,10 +187,15 @@ function wantsDevice(p: TrackPipeline): boolean {
   return !p.real || deviceEnded(p)
 }
 
-type Opening = Promise<{ stream: MediaStream; fallback: MicFallback | null }>
+type Opening = Promise<{ stream: MediaStream; fallback: MicFallback | null; system?: SystemOpened }>
 
-function openSystem(): Opening {
-  return getSystemStream().then((stream) => ({ stream, fallback: null }))
+/** The system audio, in the mode the recording asked for (all output devices, or the default one). */
+function openSystem(run: CaptureRun): Opening {
+  return openSystemAudio(run.allOutputs).then(({ stream, mode, modeFallback }) => ({
+    stream,
+    fallback: null,
+    system: { mode, modeFallback }
+  }))
 }
 
 /** Open one device. Never throws: a failure (no device, refused, timed out, or a stream without an
@@ -189,13 +210,13 @@ async function openTrack(
   try {
     const opened = await openWithin(opening, DEVICE_OPEN_TIMEOUT_MS, what, (late) => {
       const audio = late.stream.getAudioTracks()[0]
-      if (audio) onLate({ stream: late.stream, audio, fallback: late.fallback })
+      if (audio) onLate({ stream: late.stream, audio, fallback: late.fallback, system: late.system })
       else stopStream(late.stream)
     })
     stream = opened.stream
     const audio = stream.getAudioTracks()[0]
     if (!audio) throw namedError('NotFoundError', `the ${what} stream has no audio track`)
-    return { stream, audio, fallback: opened.fallback }
+    return { stream, audio, fallback: opened.fallback, system: opened.system }
   } catch (err) {
     stopStream(stream)
     return { error: mediaErrorInfo(err) }
@@ -324,6 +345,9 @@ function swapSource(
   }
   stopStream(old.stream) // stop() fires no 'ended': the old device's listeners stay quiet
   reportTrack(track, opened, run, reopened)
+  // A system device in another mode (all output devices after a fallback, or the other way round)
+  // changes whether the output split matters.
+  if (track === 'system' && run.devices) reportSplit(run, run.devices, false)
   return null
 }
 
@@ -352,7 +376,8 @@ function reportTrack(
     })
     return
   }
-  const { audio, fallback } = outcome
+  const { audio, fallback, system } = outcome
+  if (track === 'system' && system) run.systemMode = system.mode
   const st = audio.getSettings()
   send({
     type: 'trackStatus',
@@ -365,7 +390,10 @@ function reportTrack(
     ...(fallback
       ? { requested: fallback.requested, error: { name: fallback.name, message: fallback.message } }
       : {}),
-    ...(reopened ? { reopened: true } : {})
+    ...(reopened ? { reopened: true } : {}),
+    ...(track === 'system' && system
+      ? { mode: system.mode, ...(system.modeFallback ? { modeFallback: system.modeFallback } : {}) }
+      : {})
   })
   const later = (status: 'ended' | 'muted' | 'unmuted') => (): void => {
     if (!isCurrentDevice(run, track, audio)) return
@@ -401,7 +429,7 @@ async function reopenTrack(run: CaptureRun, track: RecorderTrack): Promise<Reope
 
   const opened = await openTrack(
     track === 'mic' ? 'microphone' : 'system audio',
-    track === 'mic' ? openMic(run.micDeviceId) : openSystem(),
+    track === 'mic' ? openMic(run.micDeviceId) : openSystem(run),
     lateHandler(run, track, devices, true)
   )
   if (!isCurrent(run)) {
@@ -426,10 +454,17 @@ async function reopenTrack(run: CaptureRun, track: RecorderTrack): Promise<Reope
   return 'failed'
 }
 
+/** Whether the system track records all output devices: what its device reports, or before one has
+ *  opened, what the recording asked for. */
+function recordsAllOutputs(run: CaptureRun): boolean {
+  return run.systemMode ? run.systemMode === 'allOutputs' : run.allOutputs
+}
+
 /** Tell main when the Windows default output (recorded) and the default communications output (where
  *  call apps often play) become different devices, or the same again. */
 function reportSplit(run: CaptureRun, devices: DeviceEntry[], atStart: boolean): void {
-  const split = outputSplit(devices)
+  // Recording all output devices, the call is recorded wherever it plays: no split to warn about.
+  const split = recordsAllOutputs(run) ? null : outputSplit(devices)
   if (sameSplit(split, run.split)) return
   run.split = split
   sendEvent(run, { type: 'outputSplit', split, ...(atStart ? { atStart: true } : {}) })
@@ -597,6 +632,8 @@ async function start(cfg: RecorderStartConfig): Promise<void> {
   const run: CaptureRun = {
     meetingId: cfg.meetingId,
     micDeviceId: cfg.micDeviceId,
+    allOutputs: cfg.allOutputs === true,
+    systemMode: null,
     active: true,
     late: {},
     devices: null,
@@ -650,16 +687,17 @@ async function start(cfg: RecorderStartConfig): Promise<void> {
     if (systemDevices) {
       run.devices = systemDevices
       sendEvent(run, { type: 'devices', summary: describeDevices(systemDevices), atStart: true })
-      reportSplit(run, systemDevices, true)
     }
     const systemOpen = await openTrack(
       'system audio',
-      openSystem(),
+      openSystem(run),
       lateHandler(run, 'system', systemDevices, false)
     )
     if (!('error' in systemOpen)) system = systemOpen
     if (cancelled()) return await release()
     reportTrack('system', systemOpen, run)
+    // Once the system audio is open: whether a split matters depends on what it records.
+    if (systemDevices) reportSplit(run, systemDevices, true)
 
     // A device whose wait timed out may have opened since (the mic, while the system audio was
     // opening): record it from the start after all.
@@ -687,10 +725,21 @@ async function start(cfg: RecorderStartConfig): Promise<void> {
     const sink = ctx.createGain()
     sink.gain.value = 0
     sink.connect(ctx.destination)
+    // Keep-alive (item 4.1): the graph's output is otherwise exact digital silence (sink gain 0), and
+    // newer Chromium may throttle the audio of a hidden or minimized page that plays only silence,
+    // which would stall both worklets (the window runs with backgroundThrottling off, which covers
+    // timers, not that). A constant of KEEP_ALIVE_LEVEL straight to the output keeps the context
+    // rendering; it is inaudible, rounds to 0 in 16-bit audio, and the all-outputs mode leaves this
+    // app's own sound out anyway.
+    const keepAlive = ctx.createConstantSource()
+    keepAlive.offset.value = KEEP_ALIVE_LEVEL
+    keepAlive.connect(ctx.destination)
+    keepAlive.start()
 
     state = {
       ctx,
       sink,
+      keepAlive,
       flushSamples: Math.round(cfg.sampleRate * 0.5),
       pipelines: {},
       levelTimer: null,
@@ -745,6 +794,12 @@ async function teardown(): Promise<void> {
     } catch {
       /* ignore */
     }
+  }
+  try {
+    s.keepAlive.stop()
+    s.keepAlive.disconnect()
+  } catch {
+    /* ignore */
   }
   try {
     s.sink.disconnect()

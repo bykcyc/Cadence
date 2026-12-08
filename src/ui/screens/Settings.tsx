@@ -659,13 +659,17 @@ export function SettingsScreen(): ReactNode {
     devices.some((d) => d.kind === 'audioinput' && d.deviceId === 'communications')
   const micListed =
     micValue === 'default' || micValue === 'communications' || micDevices.some((d) => d.deviceId === micValue)
-  // System audio is always the Windows default output (the recording follows it when it changes).
+  // System audio is the Windows default output (the recording follows it when it changes), or with
+  // "all output devices" on, every app on any output.
   const systemName = roleName(devices, 'audiooutput', 'default')
-  const systemText = systemName
-    ? t('systemAudio.default', { name: systemName })
-    : t('systemAudio.defaultNoName')
+  const systemText = settings.captureAllOutputs
+    ? t('systemAudio.allOutputs')
+    : systemName
+      ? t('systemAudio.default', { name: systemName })
+      : t('systemAudio.defaultNoName')
   // Calls may play on another output than the recorded one: the same text as the recording's banner.
-  const split = outputSplit(devices)
+  // Not with all output devices: the call is recorded wherever it plays.
+  const split = settings.captureAllOutputs ? null : outputSplit(devices)
   const splitMessage = split ? captureAlertMessage({ kind: 'outputSplit', split }) : null
 
   const toggleMonitor = async (): Promise<void> => {
@@ -680,7 +684,7 @@ export function SettingsScreen(): ReactNode {
     const seq = ++monitorSeq.current
     setMonitoring(true)
     setMonitorInfo(null)
-    const mon = await startLevelMonitor(settings.micDeviceId, (l) => setLevels(l))
+    const mon = await startLevelMonitor(settings.micDeviceId, settings.captureAllOutputs, (l) => setLevels(l))
     if (seq !== monitorSeq.current) {
       mon.stop() // stopped (or left the screen) while the devices were opening
       return
@@ -735,13 +739,21 @@ export function SettingsScreen(): ReactNode {
                 {systemText}
               </div>
             </div>
-            <div className="mt-0.5 text-xs text-neutral-500">{t('systemAudio.hint')}</div>
+            <div className="mt-0.5 text-xs text-neutral-500">
+              {t(settings.captureAllOutputs ? 'systemAudio.allOutputsHint' : 'systemAudio.hint')}
+            </div>
             {splitMessage && (
               <div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
                 {t(splitMessage.key, splitMessage.vars)}
               </div>
             )}
           </div>
+          <Row label={t('field.allOutputs')} hint={t('allOutputs.hint')}>
+            <Toggle
+              checked={settings.captureAllOutputs}
+              onChange={(v) => set({ captureAllOutputs: v })}
+            />
+          </Row>
           <Row label={t('field.keepMix')}>
             <Toggle checked={settings.keepMixed} onChange={(v) => set({ keepMixed: v })} />
           </Row>

@@ -749,7 +749,9 @@ async function finishSession(s: Session): Promise<void> {
       (e) => log('warn', `dictation #${s.id}:`, e instanceof Error ? e.message : String(e))
     )
   } else {
-    copyToClipboard(text)
+    await copyToClipboard(text).catch((e) =>
+      log('warn', `dictation #${s.id}: could not copy the text:`, e instanceof Error ? e.message : String(e))
+    )
   }
   const notices: string[] = []
   if (degraded) {
@@ -1009,11 +1011,11 @@ export function flushDictationForQuit(why: string): void {
   } catch (e) {
     log('warn', `dictation #${s.id}: could not save the text to the history:`, historyErrorText(e))
   }
-  try {
-    copyToClipboard(text)
-  } catch (e) {
+  // The clipboard write is async since Electron 44: it may not land if the process ends first (the
+  // text is in the history either way).
+  copyToClipboard(text).catch((e) =>
     log('warn', `dictation #${s.id}: could not copy the text:`, e instanceof Error ? e.message : String(e))
-  }
+  )
 }
 
 /** Launch prewarm, called once the main window and tray are up: when dictation is on and was used

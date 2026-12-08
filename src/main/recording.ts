@@ -135,6 +135,7 @@ function logTrackStatus(e: Extract<RecorderEvent, { type: 'trackStatus' }>): voi
         typeof e.sampleRate === 'number' ? `${e.sampleRate} Hz` : '',
         typeof e.channelCount === 'number' ? `${e.channelCount} ch` : '',
         e.muted ? 'MUTED' : '',
+        track === 'system' && e.mode ? (e.mode === 'allOutputs' ? 'all output devices' : 'default output') : '',
         // A device that replaced an earlier one mid-recording (item 1.5); else, after a 'failed'
         // report: the device opened after its wait timed out (silence until now).
         e.reopened
@@ -144,6 +145,13 @@ function logTrackStatus(e: Extract<RecorderEvent, { type: 'trackStatus' }>): voi
             : ''
       ].filter(Boolean)
       const opened = `${label}${fmt.length ? ` (${fmt.join(', ')})` : ''}`
+      if (track === 'system' && e.modeFallback) {
+        log(
+          'warn',
+          `recorder: system: all output devices are not available (${clip(e.modeFallback, 300)}), ` +
+            `recording the Windows default output instead${suffix}`
+        )
+      }
       if (e.status === 'live') log('info', `recorder: ${track} track ${opened}${suffix}`)
       else {
         log(
@@ -210,6 +218,8 @@ interface CaptureWatch {
   /** Windows moved the default output and the capture could not follow it: the system track still
    *  records the earlier device. Warned about (systemFailed) until a re-open works or sound comes. */
   systemStale: boolean
+  /** All output devices were asked for and not granted: why (item 4.2), for the banner. */
+  allOutputsFallback: string | null
   /** Device notices per kind (see noticeSuffix), and when the watch began (performance.now()). */
   notices: Partial<Record<NoticeKind, NoticeCount>>
   since: number
@@ -265,6 +275,7 @@ const WARNING_LOG_TEXT: Record<TrackWarningKind, string> = {
   micFlat: 'no sound from the mic for a while',
   systemFlat: 'no meeting audio for a long time',
   outputSplit: 'calls may play on another output device than the recorded one',
+  allOutputsFallback: 'all output devices are not available, the default output is recorded',
   writeFailed: 'the audio is no longer being saved'
 }
 
@@ -285,6 +296,7 @@ function beginWatch(s: ActiveSession): void {
     splitAtStart: false,
     endedHold: {},
     systemStale: false,
+    allOutputsFallback: null,
     notices: {},
     since: performance.now()
   }
@@ -347,7 +359,14 @@ function noteTrackStatus(e: Extract<RecorderEvent, { type: 'trackStatus' }>): vo
       if (lostAt !== undefined) noteGap(w, track, lostAt, writer.durationSec)
       dropEndedHold(w, track)
       delete w.endedAtSec[track]
-      if (track === 'system') w.systemStale = false
+      if (track === 'system') {
+        w.systemStale = false
+        // Each system track the capture opens says whether it got all output devices (item 4.2).
+        if (e.mode) {
+          w.allOutputsFallback = e.modeFallback ? clip(e.modeFallback, 200) : null
+          w.detector.setAllOutputsFallback(!!e.modeFallback)
+        }
+      }
     }
     w.detector.setTrack(track, e.status)
   } else if (e.status === 'ended') {
@@ -515,6 +534,7 @@ function warningDetail(w: CaptureWatch, kind: TrackWarningKind): string | undefi
       .filter(Boolean)
     return [...new Set(errors)].join(' · ') || undefined
   }
+  if (kind === 'allOutputsFallback') return w.allOutputsFallback || undefined
   const track: RecorderTrack = kind.startsWith('mic') ? 'mic' : 'system'
   const label = w.labels[track]
   const error = w.trackStart[track]?.error
@@ -853,11 +873,14 @@ export async function startRecording(): Promise<void> {
   }
   session = s
 
-  // No output device: system audio is the Windows default output, which the capture follows.
-  const cfg: RecorderStartConfig = { meetingId, sampleRate, micDeviceId: settings.micDeviceId }
+  // No output device: system audio is the Windows default output, which the capture follows, or
+  // (item 4.2, opt-in) the audio of all output devices.
+  const allOutputs = settings.captureAllOutputs === true
+  const cfg: RecorderStartConfig = { meetingId, sampleRate, micDeviceId: settings.micDeviceId, allOutputs }
   log(
     'info',
-    `recorder: starting ${meetingId} (${sampleRate} Hz, mic device ${settings.micDeviceId ?? 'default'}, ${settings.audioFormat})`
+    `recorder: starting ${meetingId} (${sampleRate} Hz, mic device ${settings.micDeviceId ?? 'default'}, ` +
+      `system audio ${allOutputs ? 'all output devices' : 'default output'}, ${settings.audioFormat})`
   )
   // Wait for the capture bridge so the start command isn't dropped.
   await waitForRendererReady()

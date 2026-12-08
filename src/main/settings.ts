@@ -99,6 +99,7 @@ function makeStore(): Store<AppSettings> {
       startMinimized: true,
       micDeviceId: null,
       outputDeviceId: null,
+      captureAllOutputs: false,
       audioFormat: 'flac',
       keepMixed: true,
       captureSampleRate: 48000,

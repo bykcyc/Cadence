@@ -24,6 +24,9 @@ export function onRendererGone(fn: () => void): void {
   rendererGoneListeners.push(fn)
 }
 
+/** How long after did-finish-load a window still waiting for 'ready-to-show' is shown anyway. */
+const READY_TO_SHOW_GRACE_MS = 500
+
 function overlayColors(dark: boolean): { color: string; symbolColor: string; height: number } {
   return dark
     ? { color: '#171717', symbolColor: '#e5e5ea', height: 40 }
@@ -78,9 +81,24 @@ export function createMainWindow(show = true): BrowserWindow {
     }
   })
 
-  mainWindow.on('ready-to-show', () => {
-    if (show) mainWindow?.show()
-  })
+  // Shown once its first paint is ready. electron#54025: since 44.4, a window created with
+  // show: false and a titleBarOverlay may never get 'ready-to-show' on Windows, which left the app
+  // invisible: did-finish-load (which does fire) shows it a moment later if it is still hidden.
+  // Either way it is shown once, and only when this start asked for it (not a --hidden start).
+  if (show) {
+    let shown = false
+    const showOnce = (why: string): void => {
+      const win = mainWindow
+      if (shown || !win || win.isDestroyed()) return
+      shown = true
+      if (why !== 'ready-to-show') log('warn', `window: no ready-to-show, shown after ${why}`)
+      win.show()
+    }
+    mainWindow.once('ready-to-show', () => showOnce('ready-to-show'))
+    mainWindow.webContents.once('did-finish-load', () => {
+      setTimeout(() => showOnce('did-finish-load'), READY_TO_SHOW_GRACE_MS)
+    })
+  }
 
   // Close button hides to tray instead of quitting (app lives in the tray).
   mainWindow.on('close', (e) => {
@@ -114,12 +132,13 @@ export function createMainWindow(show = true): BrowserWindow {
     return { action: 'deny' }
   })
 
-  // Renderer console (Electron 33: level 0 verbose, 1 info, 2 warning, 3 error). Warnings and errors
-  // go to main.log, since console output is lost in a packaged build; lower levels are printed in
-  // dev only, as before.
-  mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
-    if (level >= 2) {
-      const where = sourceId ? ` (${basename(sourceId.split('?')[0])}:${line})` : ''
+  // Renderer console (since Electron 35 the details come on the event, level 'debug' | 'info' |
+  // 'warning' | 'error'). Warnings and errors go to main.log, since console output is lost in a
+  // packaged build; lower levels are printed in dev only, as before.
+  mainWindow.webContents.on('console-message', (e) => {
+    const { level, message, lineNumber, sourceId } = e
+    if (level === 'warning' || level === 'error') {
+      const where = sourceId ? ` (${basename(sourceId.split('?')[0])}:${lineNumber})` : ''
       const text = `${message.slice(0, 500)}${where}`
       const pass = rendererConsole.check(text)
       if (!pass) return
@@ -128,7 +147,7 @@ export function createMainWindow(show = true): BrowserWindow {
         pass.rateDropped ? `${pass.rateDropped} other renderer messages dropped` : ''
       ].filter(Boolean)
       log(
-        level >= 3 ? 'error' : 'warn',
+        level === 'error' ? 'error' : 'warn',
         `renderer: ${text}${notes.length ? ` [${notes.join('; ')}]` : ''}`
       )
     } else if (is.dev) {
